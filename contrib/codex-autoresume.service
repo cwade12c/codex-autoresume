@@ -1,0 +1,15 @@
+[Unit]
+Description=Codex Auto-Resume Daemon (ChatGPT Desktop / Phone Remote Control)
+After=default.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/codex-autoresume daemon
+Environment=PATH=%h/.local/bin:/home/linuxbrew/.linuxbrew/bin:/usr/local/bin:/usr/bin:/bin
+Restart=on-failure
+RestartSec=5s
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target

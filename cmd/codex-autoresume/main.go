@@ -14,14 +14,14 @@ import (
 	"syscall"
 	"time"
 
-	"codex-autoresume/internal/codex"
-	"codex-autoresume/internal/config"
-	"codex-autoresume/internal/daemon"
-	"codex-autoresume/internal/inhibit"
-	"codex-autoresume/internal/mcp"
-	"codex-autoresume/internal/notify"
-	"codex-autoresume/internal/rollout"
-	"codex-autoresume/internal/state"
+	"github.com/cwade12c/codex-autoresume/internal/codex"
+	"github.com/cwade12c/codex-autoresume/internal/config"
+	"github.com/cwade12c/codex-autoresume/internal/daemon"
+	"github.com/cwade12c/codex-autoresume/internal/inhibit"
+	"github.com/cwade12c/codex-autoresume/internal/mcp"
+	"github.com/cwade12c/codex-autoresume/internal/notify"
+	"github.com/cwade12c/codex-autoresume/internal/rollout"
+	"github.com/cwade12c/codex-autoresume/internal/state"
 )
 
 func main() {

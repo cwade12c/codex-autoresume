@@ -10,9 +10,9 @@ import (
 	"testing"
 	"time"
 
-	"codex-autoresume/internal/codex"
-	"codex-autoresume/internal/config"
-	"codex-autoresume/internal/state"
+	"github.com/cwade12c/codex-autoresume/internal/codex"
+	"github.com/cwade12c/codex-autoresume/internal/config"
+	"github.com/cwade12c/codex-autoresume/internal/state"
 )
 
 type stubClient struct {

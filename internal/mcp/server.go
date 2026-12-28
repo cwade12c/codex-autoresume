@@ -11,10 +11,10 @@ import (
 	"strings"
 	"time"
 
-	"codex-autoresume/internal/codex"
-	"codex-autoresume/internal/config"
-	"codex-autoresume/internal/rollout"
-	"codex-autoresume/internal/state"
+	"github.com/cwade12c/codex-autoresume/internal/codex"
+	"github.com/cwade12c/codex-autoresume/internal/config"
+	"github.com/cwade12c/codex-autoresume/internal/rollout"
+	"github.com/cwade12c/codex-autoresume/internal/state"
 )
 
 const ServerVersion = "0.1.0"

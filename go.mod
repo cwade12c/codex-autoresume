@@ -1,4 +1,4 @@
-module codex-autoresume
+module github.com/cwade12c/codex-autoresume
 
 go 1.27.5
 

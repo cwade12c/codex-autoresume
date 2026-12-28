@@ -13,12 +13,12 @@ import (
 
 	"github.com/fsnotify/fsnotify"
 
-	"codex-autoresume/internal/codex"
-	"codex-autoresume/internal/config"
-	"codex-autoresume/internal/inhibit"
-	"codex-autoresume/internal/notify"
-	"codex-autoresume/internal/rollout"
-	"codex-autoresume/internal/state"
+	"github.com/cwade12c/codex-autoresume/internal/codex"
+	"github.com/cwade12c/codex-autoresume/internal/config"
+	"github.com/cwade12c/codex-autoresume/internal/inhibit"
+	"github.com/cwade12c/codex-autoresume/internal/notify"
+	"github.com/cwade12c/codex-autoresume/internal/rollout"
+	"github.com/cwade12c/codex-autoresume/internal/state"
 )
 
 var defaultRetryBackoffs = []time.Duration{
