@@ -237,14 +237,16 @@ type Client interface {
 
 // CLIClient implements Client by invoking the configured codex binary.
 type CLIClient struct {
-	CodexBin  string
-	CodexHome string
+	CodexBin   string
+	CodexHome  string
+	ChatGPTBin string
 }
 
-func NewCLIClient(codexBin, codexHome string) *CLIClient {
+func NewCLIClient(codexBin, codexHome, chatgptBin string) *CLIClient {
 	return &CLIClient{
-		CodexBin:  codexBin,
-		CodexHome: codexHome,
+		CodexBin:   codexBin,
+		CodexHome:  codexHome,
+		ChatGPTBin: chatgptBin,
 	}
 }
 

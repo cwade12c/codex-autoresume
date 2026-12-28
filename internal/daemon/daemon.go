@@ -838,6 +838,10 @@ func (d *Daemon) attemptResume(ctx context.Context, tid string) {
 		return
 	}
 
+	if qRes.WakeAttempted {
+		d.Logger.Printf("thread %s: desktop wake handoff (ok=%t): %s", tid, qRes.WakeSucceeded, qRes.WakeDetail)
+	}
+
 	// Step 6: Do NOT blindly trust exit code 0. Monitor rollout for a newly started turn.
 	confirmed := d.waitForNewTurn(ctx, rp, preTurnSeq, preUserMsgs, preTerminalOffset)
 
@@ -869,8 +873,11 @@ func (d *Daemon) attemptResume(ctx context.Context, tid string) {
 	}
 
 	// Ambiguous delivery (no new turn confirmed within verify window) -> NEVER resend; mark needs_attention.
-	detail := fmt.Sprintf("codex queue exited %d (warning=%t) but no new turn started in rollout within %s",
-		qRes.ExitCode, qRes.HasWarning, d.VerifyTimeout)
+	detail := fmt.Sprintf("codex queue exited %d (warning=%t, desktop_wake=%t) but no new turn started in rollout within %s",
+		qRes.ExitCode, qRes.HasWarning, qRes.WakeSucceeded, d.VerifyTimeout)
+	if qRes.WakeDetail != "" {
+		detail += fmt.Sprintf("; wake: %s", truncate(qRes.WakeDetail, 200))
+	}
 	if qRes.Stderr != "" {
 		detail += fmt.Sprintf("; stderr: %s", truncate(qRes.Stderr, 240))
 	} else if qRes.Stdout != "" {

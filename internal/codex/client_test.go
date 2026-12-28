@@ -87,6 +87,9 @@ func TestEvaluateForWaitAndResume(t *testing.T) {
 		if !DetectQueueWarning("", "Warning: failed to resume thread on local daemon") {
 			t.Fatalf("expected DetectQueueWarning=true")
 		}
+		if !DetectQueueWarning("Queued message ...", "Warning: message was queued, but could not resume thread 01a2: start a local daemon or specify a server with --remote") {
+			t.Fatalf("expected DetectQueueWarning=true for exact codex queue --resume warning")
+		}
 		if DetectQueueWarning("Queued message for thread 01a2...", "") {
 			t.Fatalf("expected DetectQueueWarning=false on clean output")
 		}

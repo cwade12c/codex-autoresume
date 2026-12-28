@@ -100,7 +100,7 @@ func runDaemon(cfgPath, statePath string, args []string) error {
 		return err
 	}
 	store := state.NewStore(statePath)
-	client := codex.NewCLIClient(cfg.CodexBin, cfg.CodexHome)
+	client := codex.NewCLIClient(cfg.CodexBin, cfg.CodexHome, cfg.ChatGPTBin)
 	logger := log.New(os.Stderr, "[codex-autoresume] ", log.LstdFlags)
 	d := daemon.New(cfgPath, store, client, inhibit.NewSystemdInhibitor(), notify.New(), logger)
 
@@ -122,7 +122,7 @@ func runMCP(cfgPath, statePath string, args []string) error {
 		return err
 	}
 	store := state.NewStore(statePath)
-	client := codex.NewCLIClient(cfg.CodexBin, cfg.CodexHome)
+	client := codex.NewCLIClient(cfg.CodexBin, cfg.CodexHome, cfg.ChatGPTBin)
 	srv := mcp.NewServer(cfgPath, store, client)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -297,7 +297,7 @@ func runStatus(cfgPath, statePath string, args []string) error {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	client := codex.NewCLIClient(cfg.CodexBin, cfg.CodexHome)
+	client := codex.NewCLIClient(cfg.CodexBin, cfg.CodexHome, cfg.ChatGPTBin)
 	rl, rlErr := client.ReadRateLimits(ctx)
 
 	if asJSON {
@@ -480,6 +480,7 @@ func runProbe(cfgPath string, args []string) error {
 	fmt.Printf("Mode:         %s\n", cfg.Mode)
 	fmt.Printf("codex_bin:    %s\n", cfg.CodexBin)
 	fmt.Printf("codex_home:   %s\n", cfg.CodexHome)
+	fmt.Printf("chatgpt_bin:  %s (desktop running=%t)\n", cfg.ChatGPTBin, codex.ChatGPTDesktopRunning())
 
 	// 1. Verify codex binary & version
 	verOut, err := exec.Command(cfg.CodexBin, "--version").CombinedOutput()
@@ -512,7 +513,7 @@ func runProbe(cfgPath string, args []string) error {
 	// 4. Live read-only app-server probe
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	client := codex.NewCLIClient(cfg.CodexBin, cfg.CodexHome)
+	client := codex.NewCLIClient(cfg.CodexBin, cfg.CodexHome, cfg.ChatGPTBin)
 	initRes, rl, err := client.Probe(ctx)
 	if err != nil {
 		return fmt.Errorf("app-server probe failed: %w", err)
