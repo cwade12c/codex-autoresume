@@ -1,0 +1,94 @@
+package codex
+
+import "testing"
+
+func boolPtr(b bool) *bool    { return &b }
+func int64Ptr(v int64) *int64 { return &v }
+func strPtr(s string) *string { return &s }
+
+func TestEvaluateForWaitAndResume(t *testing.T) {
+	reset := int64Ptr(1798441209)
+
+	t.Run("5h wait allowed when weekly below 100", func(t *testing.T) {
+		resp := &RateLimitsResponse{
+			OrdinaryUsageAllowed: boolPtr(false),
+			RateLimits: RateLimitSnapshot{
+				Primary:   &RateLimitWindow{UsedPercent: 100, ResetsAt: reset},
+				Secondary: &RateLimitWindow{UsedPercent: 45, ResetsAt: int64Ptr(1799028009)},
+				PlanType:  strPtr("plus"),
+			},
+		}
+		v := EvaluateForWait(resp, 0)
+		if !v.CanWaitFor5h || v.Blocked || v.ResetsAt != *reset {
+			t.Fatalf("unexpected wait verdict: %+v", v)
+		}
+	})
+
+	t.Run("weekly exhausted blocks wait and resume", func(t *testing.T) {
+		resp := &RateLimitsResponse{
+			OrdinaryUsageAllowed: boolPtr(false),
+			RateLimits: RateLimitSnapshot{
+				Primary:   &RateLimitWindow{UsedPercent: 100, ResetsAt: reset},
+				Secondary: &RateLimitWindow{UsedPercent: 100, ResetsAt: int64Ptr(1799028009)},
+				PlanType:  strPtr("plus"),
+			},
+		}
+		if v := EvaluateForWait(resp, 0); !v.Blocked {
+			t.Fatalf("expected wait blocked for weekly exhaustion: %+v", v)
+		}
+		if v := EvaluateForResume(resp); !v.Blocked || v.CanResumeNow {
+			t.Fatalf("expected resume blocked for weekly exhaustion: %+v", v)
+		}
+	})
+
+	t.Run("resume requires explicit ordinaryUsageAllowed true", func(t *testing.T) {
+		// null ordinaryUsageAllowed fails closed
+		respNull := &RateLimitsResponse{
+			OrdinaryUsageAllowed: nil,
+			RateLimits: RateLimitSnapshot{
+				Primary:   &RateLimitWindow{UsedPercent: 0, ResetsAt: reset},
+				Secondary: &RateLimitWindow{UsedPercent: 10},
+				PlanType:  strPtr("plus"),
+			},
+		}
+		if v := EvaluateForResume(respNull); v.CanResumeNow {
+			t.Fatalf("expected fail-closed when ordinaryUsageAllowed is null: %+v", v)
+		}
+
+		// paid credits available while ordinaryUsageAllowed=false fails closed
+		respCredits := &RateLimitsResponse{
+			OrdinaryUsageAllowed: boolPtr(false),
+			RateLimits: RateLimitSnapshot{
+				Primary:   &RateLimitWindow{UsedPercent: 100, ResetsAt: reset},
+				Secondary: &RateLimitWindow{UsedPercent: 10},
+				Credits:   &CreditsSnapshot{HasCredits: true, Unlimited: false, Balance: strPtr("15.00")},
+				PlanType:  strPtr("plus"),
+			},
+		}
+		if v := EvaluateForResume(respCredits); v.CanResumeNow {
+			t.Fatalf("must not resume into paid credits: %+v", v)
+		}
+
+		// ordinaryUsageAllowed=true and primary < 100 -> allowed
+		respOK := &RateLimitsResponse{
+			OrdinaryUsageAllowed: boolPtr(true),
+			RateLimits: RateLimitSnapshot{
+				Primary:   &RateLimitWindow{UsedPercent: 0, ResetsAt: reset},
+				Secondary: &RateLimitWindow{UsedPercent: 10},
+				PlanType:  strPtr("plus"),
+			},
+		}
+		if v := EvaluateForResume(respOK); !v.CanResumeNow || v.Blocked {
+			t.Fatalf("expected CanResumeNow=true: %+v", v)
+		}
+	})
+
+	t.Run("detect queue warning on exit 0", func(t *testing.T) {
+		if !DetectQueueWarning("", "Warning: failed to resume thread on local daemon") {
+			t.Fatalf("expected DetectQueueWarning=true")
+		}
+		if DetectQueueWarning("Queued message for thread 01a2...", "") {
+			t.Fatalf("expected DetectQueueWarning=false on clean output")
+		}
+	})
+}
