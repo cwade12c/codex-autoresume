@@ -67,6 +67,7 @@ type State struct {
 	UpdatedAt        time.Time               `json:"updated_at"`
 	SleepInhibited   bool                    `json:"sleep_inhibited"`
 	InhibitSince     *time.Time              `json:"inhibit_since,omitempty"`
+	CheckRequestedAt int64                   `json:"check_requested_at,omitempty"`
 	Threads          map[string]*ThreadState `json:"threads"`
 	RecentEvents     []Event                 `json:"recent_events"`
 }

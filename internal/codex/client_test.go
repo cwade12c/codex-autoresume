@@ -94,4 +94,48 @@ func TestEvaluateForWaitAndResume(t *testing.T) {
 			t.Fatalf("expected DetectQueueWarning=false on clean output")
 		}
 	})
+
+	t.Run("early reset evaluation and window shortening", func(t *testing.T) {
+		origReset := int64(1798441209)
+
+		// Early reset to 0% with ordinaryUsageAllowed=true -> resume now
+		respReset := &RateLimitsResponse{
+			OrdinaryUsageAllowed: boolPtr(true),
+			RateLimits: RateLimitSnapshot{
+				Primary:   &RateLimitWindow{UsedPercent: 0, ResetsAt: int64Ptr(origReset + 18000)},
+				Secondary: &RateLimitWindow{UsedPercent: 0},
+				PlanType:  strPtr("plus"),
+			},
+		}
+		if v := EvaluateForEarlyReset(respReset, origReset); !v.CanResumeNow || v.Blocked {
+			t.Fatalf("expected early reset allowed: %+v", v)
+		}
+
+		// High usage (98%) in same reset window -> fail closed (avoid stale read)
+		respStale := &RateLimitsResponse{
+			OrdinaryUsageAllowed: boolPtr(true),
+			RateLimits: RateLimitSnapshot{
+				Primary:   &RateLimitWindow{UsedPercent: 98, ResetsAt: int64Ptr(origReset)},
+				Secondary: &RateLimitWindow{UsedPercent: 10},
+				PlanType:  strPtr("plus"),
+			},
+		}
+		if v := EvaluateForEarlyReset(respStale, origReset); v.CanResumeNow {
+			t.Fatalf("expected fail-closed on 98%% same window: %+v", v)
+		}
+
+		// Shortened reset window detected
+		shorter := origReset - 3600
+		respShorter := &RateLimitsResponse{
+			OrdinaryUsageAllowed: boolPtr(false),
+			RateLimits: RateLimitSnapshot{
+				Primary:   &RateLimitWindow{UsedPercent: 100, ResetsAt: int64Ptr(shorter)},
+				Secondary: &RateLimitWindow{UsedPercent: 10},
+				PlanType:  strPtr("plus"),
+			},
+		}
+		if got := EarlierResetAt(respShorter, origReset); got != shorter {
+			t.Fatalf("expected EarlierResetAt=%d, got %d", shorter, got)
+		}
+	})
 }

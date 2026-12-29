@@ -25,6 +25,9 @@ Use the `codex_auto_resume` MCP server tools whenever the user asks to arm, disa
 - **"when will this resume?"** / **"auto-resume status"** / **"check quota / reset time"**:
   - Call `auto_resume_status` (optionally with `thread_id`).
 
+- **"my usage reset early"** / **"check quota now"** / **"resume waiting threads now"**:
+  - Call `auto_resume_check`.
+
 - **"switch auto-resume to auto-all"** / **"switch to opt-in"**:
   - Call `auto_resume_set_mode` with `mode: "auto-all"` or `mode: "opt-in"`.
 

@@ -48,11 +48,13 @@ type Daemon struct {
 	RetryBackoffs     []time.Duration
 	AutoAllMaxAge     time.Duration
 
-	mu        sync.Mutex
-	resuming  map[string]bool
-	wakeCh    chan struct{}
-	watchedMu sync.Mutex
-	watched   map[string]bool
+	mu                  sync.Mutex
+	resuming            map[string]bool
+	lastEarlyPoll       time.Time
+	lastHandledCheckReq int64
+	wakeCh              chan struct{}
+	watchedMu           sync.Mutex
+	watched             map[string]bool
 }
 
 func New(configPath string, store *state.Store, client codex.Client, inh inhibit.Manager, notif *notify.Notifier, logger *log.Logger) *Daemon {
@@ -125,6 +127,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 	// Initial reconciliation sweep.
 	d.Reconcile(ctx)
 	d.ProcessDueThreads(ctx)
+	d.CheckEarlyResets(ctx, d.consumeCheckRequest())
 	d.syncInhibitor(ctx)
 
 	reconcileTicker := time.NewTicker(d.ReconcileInterval)
@@ -179,6 +182,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 			} else if ev.Name == d.Store.Path || ev.Name == d.ConfigPath {
 				d.Reconcile(ctx)
 				d.ProcessDueThreads(ctx)
+				d.CheckEarlyResets(ctx, d.consumeCheckRequest())
 				d.syncInhibitor(ctx)
 				resetTimer()
 			}
@@ -195,16 +199,19 @@ func (d *Daemon) Run(ctx context.Context) error {
 			d.addRecursiveWatches(watcher, filepath.Join(curCfg.CodexHome, "sessions"))
 			d.Reconcile(ctx)
 			d.ProcessDueThreads(ctx)
+			d.CheckEarlyResets(ctx, d.consumeCheckRequest())
 			d.syncInhibitor(ctx)
 			resetTimer()
 
 		case <-timer.C:
 			d.ProcessDueThreads(ctx)
+			d.CheckEarlyResets(ctx, d.consumeCheckRequest())
 			d.syncInhibitor(ctx)
 			resetTimer()
 
 		case <-d.wakeCh:
 			d.ProcessDueThreads(ctx)
+			d.CheckEarlyResets(ctx, d.consumeCheckRequest())
 			d.syncInhibitor(ctx)
 			resetTimer()
 		}
@@ -687,6 +694,150 @@ func (d *Daemon) ProcessDueThreads(ctx context.Context) {
 		}
 	}
 	for _, tid := range due {
+		d.attemptResume(ctx, tid)
+	}
+}
+
+func (d *Daemon) consumeCheckRequest() bool {
+	st, err := d.Store.Load()
+	if err != nil {
+		return false
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if st.CheckRequestedAt > d.lastHandledCheckReq {
+		d.lastHandledCheckReq = st.CheckRequestedAt
+		return true
+	}
+	return false
+}
+
+// CheckEarlyResets polls account/rateLimits/read at most once per EarlyCheckIntervalSeconds
+// (or immediately when force=true) while at least one thread is in waiting_for_reset.
+// If OpenAI applied an early/unscheduled quota reset, it immediately triggers the normal
+// fail-closed single-shot resume flow; if resetsAt moved earlier, it shortens the wait schedule.
+func (d *Daemon) CheckEarlyResets(ctx context.Context, force bool) {
+	cfg := d.loadConfig()
+	st, err := d.Store.Load()
+	if err != nil {
+		return
+	}
+
+	now := d.Now()
+	nowUnix := now.Unix()
+	earlyInterval := time.Duration(cfg.EarlyCheckIntervalSeconds) * time.Second
+
+	var waiting []*state.ThreadState
+	for _, th := range st.Threads {
+		if th.Status != state.StatusWaitingForReset || th.ExplicitDisarm {
+			continue
+		}
+		target := th.NextCheckAt
+		if target == 0 {
+			target = th.ScheduledResumeAt
+		}
+		if target > nowUnix {
+			waiting = append(waiting, th)
+		}
+	}
+
+	if len(waiting) == 0 {
+		d.mu.Lock()
+		d.lastEarlyPoll = time.Time{}
+		d.mu.Unlock()
+		return
+	}
+
+	if !force {
+		if earlyInterval <= 0 {
+			return
+		}
+		d.mu.Lock()
+		lastPoll := d.lastEarlyPoll
+		d.mu.Unlock()
+		if !lastPoll.IsZero() && now.Sub(lastPoll) < earlyInterval {
+			return
+		}
+	}
+
+	// Filter to threads eligible for an early check. On periodic polls, require the thread to
+	// have been waiting at least earlyInterval so we do not poll right after hitting a limit.
+	var eligible []*state.ThreadState
+	for _, th := range waiting {
+		if force || th.WaitingSince.IsZero() || now.Sub(th.WaitingSince) >= earlyInterval {
+			eligible = append(eligible, th)
+		}
+	}
+	if len(eligible) == 0 {
+		return
+	}
+
+	d.mu.Lock()
+	d.lastEarlyPoll = now
+	d.mu.Unlock()
+
+	probeCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	rl, rlErr := d.Client.ReadRateLimits(probeCtx)
+	cancel()
+	if rlErr != nil {
+		d.Logger.Printf("early-reset check: account/rateLimits/read failed (%v); keeping scheduled wait", rlErr)
+		return
+	}
+
+	var toResume []string
+	for _, th := range eligible {
+		v := codex.EvaluateForEarlyReset(rl, th.ResetAt)
+		if v.Blocked {
+			d.markNeedsAttention(ctx, cfg, th.ThreadID, "early-reset check blocked: "+v.Reason)
+			continue
+		}
+		if v.CanResumeNow {
+			origSched := time.Unix(th.ScheduledResumeAt, 0).Local().Format("15:04:05")
+			d.Logger.Printf("thread %s: early quota reset detected (%s; originally scheduled %s) — resuming now",
+				th.ThreadID, v.Reason, origSched)
+			_, _ = d.Store.Modify(func(cur *state.State) error {
+				t := cur.Threads[th.ThreadID]
+				if t == nil || t.Status != state.StatusWaitingForReset {
+					return nil
+				}
+				t.NextCheckAt = nowUnix
+				t.UpdatedAt = now
+				cur.AddEvent(th.ThreadID, "early_reset_detected", fmt.Sprintf("%s (was scheduled %s)", v.Reason, origSched))
+				return nil
+			})
+			toResume = append(toResume, th.ThreadID)
+			continue
+		}
+
+		// Not yet reset, but check if backend shortened the reset window.
+		if earlier := codex.EarlierResetAt(rl, th.ResetAt); earlier > 0 {
+			newSched := earlier + int64(cfg.ResetBufferSeconds)
+			if newSched < nowUnix {
+				newSched = nowUnix + 2
+			}
+			d.Logger.Printf("thread %s: reset window moved earlier (%s -> %s)",
+				th.ThreadID,
+				time.Unix(th.ResetAt, 0).Local().Format("15:04:05"),
+				time.Unix(earlier, 0).Local().Format("15:04:05"))
+			_, _ = d.Store.Modify(func(cur *state.State) error {
+				t := cur.Threads[th.ThreadID]
+				if t == nil || t.Status != state.StatusWaitingForReset {
+					return nil
+				}
+				t.ResetAt = earlier
+				t.ScheduledResumeAt = newSched
+				if t.NextCheckAt == 0 || newSched < t.NextCheckAt {
+					t.NextCheckAt = newSched
+				}
+				t.UpdatedAt = now
+				cur.AddEvent(th.ThreadID, "reset_window_shortened", fmt.Sprintf("new scheduled resume %s",
+					time.Unix(newSched, 0).Local().Format(time.RFC3339)))
+				return nil
+			})
+		}
+	}
+
+	for _, tid := range toResume {
 		d.attemptResume(ctx, tid)
 	}
 }

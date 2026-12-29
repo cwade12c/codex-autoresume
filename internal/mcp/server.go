@@ -271,6 +271,14 @@ func toolDefinitions() []map[string]any {
 				},
 			},
 		},
+		{
+			"name":        "auto_resume_check",
+			"description": "Immediately check live Codex quota for an early/unscheduled reset and signal the daemon to resume any waiting threads whose included quota is now available.",
+			"inputSchema": map[string]any{
+				"type":       "object",
+				"properties": map[string]any{},
+			},
+		},
 	}
 }
 
@@ -432,9 +440,52 @@ func (s *Server) handleToolCall(ctx context.Context, params toolCallParams) tool
 		}
 		return okResult(s.formatStatus(ctx, cfg, strings.TrimSpace(args.ThreadID)))
 
+	case "auto_resume_check":
+		return s.handleCheck(ctx)
+
 	default:
 		return errResult(fmt.Sprintf("unknown tool: %s", params.Name))
 	}
+}
+
+func (s *Server) handleCheck(ctx context.Context) toolResult {
+	var waiting int
+	now := time.Now().UTC()
+	_, err := s.Store.Modify(func(st *state.State) error {
+		waiting = st.WaitingCount()
+		if waiting > 0 {
+			st.CheckRequestedAt = now.UnixNano()
+			st.AddEvent("", "check_requested", "early-reset check requested via MCP")
+		}
+		return nil
+	})
+	if err != nil {
+		return errResult(fmt.Sprintf("failed to signal daemon: %v", err))
+	}
+
+	var b strings.Builder
+	if s.Client != nil {
+		qCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+		rl, rlErr := s.Client.ReadRateLimits(qCtx)
+		cancel()
+		if rlErr != nil {
+			fmt.Fprintf(&b, "Live quota check failed: %v\n", rlErr)
+		} else {
+			v := codex.EvaluateForResume(rl)
+			bucket := rl.EffectiveBucket()
+			pct := -1
+			if bucket.Primary != nil {
+				pct = bucket.Primary.UsedPercent
+			}
+			fmt.Fprintf(&b, "Live quota: 5h=%d%%, canResumeNow=%t (%s)\n", pct, v.CanResumeNow, v.Reason)
+		}
+	}
+	if waiting == 0 {
+		b.WriteString("No threads are currently in waiting_for_reset.")
+	} else {
+		fmt.Fprintf(&b, "Signaled codex-autoresume daemon to immediately check %d waiting thread(s) for early reset.", waiting)
+	}
+	return okResult(b.String())
 }
 
 // resolveThreadID implements the tiered fail-closed resolution strategy:

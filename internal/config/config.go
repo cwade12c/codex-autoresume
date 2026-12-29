@@ -16,17 +16,18 @@ const (
 
 // Config holds the user-configurable settings for codex-autoresume.
 type Config struct {
-	Mode                  string `json:"mode"`
-	CodexBin              string `json:"codex_bin"`
-	CodexHome             string `json:"codex_home"`
-	ChatGPTBin            string `json:"chatgpt_bin"`
-	ResetBufferSeconds    int    `json:"reset_buffer_seconds"`
-	ContinueMessage       string `json:"continue_message"`
-	GoalResumeMessage     string `json:"goal_resume_message"`
-	MaxResumesPerThread   int    `json:"max_resumes_per_thread"`
-	NotifyURL             string `json:"notify_url"`
-	InhibitSleep          bool   `json:"inhibit_sleep"`
-	DisarmOnCleanComplete bool   `json:"disarm_on_clean_complete"`
+	Mode                      string `json:"mode"`
+	CodexBin                  string `json:"codex_bin"`
+	CodexHome                 string `json:"codex_home"`
+	ChatGPTBin                string `json:"chatgpt_bin"`
+	ResetBufferSeconds        int    `json:"reset_buffer_seconds"`
+	EarlyCheckIntervalSeconds int    `json:"early_check_interval_seconds"`
+	ContinueMessage           string `json:"continue_message"`
+	GoalResumeMessage         string `json:"goal_resume_message"`
+	MaxResumesPerThread       int    `json:"max_resumes_per_thread"`
+	NotifyURL                 string `json:"notify_url"`
+	InhibitSleep              bool   `json:"inhibit_sleep"`
+	DisarmOnCleanComplete     bool   `json:"disarm_on_clean_complete"`
 }
 
 // DefaultPath returns ~/.config/codex-autoresume/config.toml (respecting XDG_CONFIG_HOME).
@@ -57,12 +58,13 @@ func Default() Config {
 		chatgptBin = ""
 	}
 	return Config{
-		Mode:                  ModeOptIn,
-		CodexBin:              codexBin,
-		CodexHome:             codexHome,
-		ChatGPTBin:            chatgptBin,
-		ResetBufferSeconds:    45,
-		ContinueMessage:       "Usage limit has reset. Please continue from where you left off.",
+		Mode:                      ModeOptIn,
+		CodexBin:                  codexBin,
+		CodexHome:                 codexHome,
+		ChatGPTBin:                chatgptBin,
+		ResetBufferSeconds:        45,
+		EarlyCheckIntervalSeconds: 900,
+		ContinueMessage:           "Usage limit has reset. Please continue from where you left off.",
 		GoalResumeMessage:     "/goal resume",
 		MaxResumesPerThread:   6,
 		NotifyURL:             "",
@@ -129,6 +131,12 @@ func Load(path string) (Config, error) {
 				return cfg, fmt.Errorf("%s:%d: reset_buffer_seconds: %w", path, lineNo, err)
 			}
 			cfg.ResetBufferSeconds = n
+		case "early_check_interval_seconds":
+			n, err := strconv.Atoi(val)
+			if err != nil {
+				return cfg, fmt.Errorf("%s:%d: early_check_interval_seconds: %w", path, lineNo, err)
+			}
+			cfg.EarlyCheckIntervalSeconds = n
 		case "continue_message":
 			s, err := parseTOMLString(val)
 			if err != nil {
@@ -184,6 +192,9 @@ func (c Config) Validate() error {
 	if c.ResetBufferSeconds < 0 {
 		return fmt.Errorf("reset_buffer_seconds must be >= 0 (got %d)", c.ResetBufferSeconds)
 	}
+	if c.EarlyCheckIntervalSeconds < 0 {
+		return fmt.Errorf("early_check_interval_seconds must be >= 0 (got %d)", c.EarlyCheckIntervalSeconds)
+	}
 	if c.MaxResumesPerThread < 1 {
 		return fmt.Errorf("max_resumes_per_thread must be >= 1 (got %d)", c.MaxResumesPerThread)
 	}
@@ -219,6 +230,7 @@ func Save(path string, cfg Config) error {
 	fmt.Fprintf(&b, "codex_home = %s\n", strconv.Quote(cfg.CodexHome))
 	fmt.Fprintf(&b, "chatgpt_bin = %s\n", strconv.Quote(cfg.ChatGPTBin))
 	fmt.Fprintf(&b, "reset_buffer_seconds = %d\n", cfg.ResetBufferSeconds)
+	fmt.Fprintf(&b, "early_check_interval_seconds = %d\n", cfg.EarlyCheckIntervalSeconds)
 	fmt.Fprintf(&b, "continue_message = %s\n", strconv.Quote(cfg.ContinueMessage))
 	fmt.Fprintf(&b, "goal_resume_message = %s\n", strconv.Quote(cfg.GoalResumeMessage))
 	fmt.Fprintf(&b, "max_resumes_per_thread = %d\n", cfg.MaxResumesPerThread)

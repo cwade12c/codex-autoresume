@@ -50,6 +50,8 @@ func main() {
 		err = runStatus(cfgPath, statePath, args)
 	case "config":
 		err = runConfig(cfgPath, args)
+	case "check":
+		err = runCheck(cfgPath, statePath, args)
 	case "probe":
 		err = runProbe(cfgPath, args)
 	case "-h", "--help", "help":
@@ -76,6 +78,7 @@ Usage:
   codex-autoresume arm [--thread <UUID>] [--message]   Opt in a thread for auto-resume
   codex-autoresume disarm [--thread <UUID> | --all]    Disarm a thread (or all threads)
   codex-autoresume status [--json]                     Show mode, live quota, threads, sleep-inhibit, events
+  codex-autoresume check                               Immediately check live quota for an early reset
   codex-autoresume config [--mode opt-in|auto-all]     View or update configuration
   codex-autoresume probe                               Read-only diagnostic check of Codex app-server & queue`)
 }
@@ -403,12 +406,13 @@ func runStatus(cfgPath, statePath string, args []string) error {
 func runConfig(cfgPath string, args []string) error {
 	fs := flag.NewFlagSet("config", flag.ContinueOnError)
 	var mode, notifyURL string
-	var resetBuf, maxResumes int
+	var resetBuf, earlyCheck, maxResumes int
 	var setNotify, setInhibit bool
 	var inhibitVal bool
 	fs.StringVar(&mode, "mode", "", "Trigger mode: opt-in or auto-all")
 	fs.StringVar(&notifyURL, "notify-url", "", "Optional HTTP POST / ntfy.sh URL")
 	fs.IntVar(&resetBuf, "reset-buffer", -1, "Seconds to wait after resetsAt before resuming")
+	fs.IntVar(&earlyCheck, "early-check-interval", -1, "Seconds between early-reset polls while waiting (0 to disable)")
 	fs.IntVar(&maxResumes, "max-resumes", -1, "Max auto-resumes per thread")
 	fs.BoolVar(&inhibitVal, "inhibit-sleep", true, "Inhibit sleep while waiting for reset")
 	fs.StringVar(&cfgPath, "config", cfgPath, "Path to config.toml")
@@ -442,6 +446,10 @@ func runConfig(cfgPath string, args []string) error {
 		cfg.ResetBufferSeconds = resetBuf
 		changed = true
 	}
+	if earlyCheck >= 0 {
+		cfg.EarlyCheckIntervalSeconds = earlyCheck
+		changed = true
+	}
 	if maxResumes >= 0 {
 		cfg.MaxResumesPerThread = maxResumes
 		changed = true
@@ -461,6 +469,56 @@ func runConfig(cfgPath string, args []string) error {
 	enc := json.NewEncoder(os.Stdout)
 	enc.SetIndent("", "  ")
 	return enc.Encode(cfg)
+}
+
+func runCheck(cfgPath, statePath string, args []string) error {
+	fs := flag.NewFlagSet("check", flag.ContinueOnError)
+	fs.StringVar(&cfgPath, "config", cfgPath, "Path to config.toml")
+	fs.StringVar(&statePath, "state", statePath, "Path to state.json")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		return err
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	client := codex.NewCLIClient(cfg.CodexBin, cfg.CodexHome, cfg.ChatGPTBin)
+	rl, rlErr := client.ReadRateLimits(ctx)
+	if rlErr != nil {
+		fmt.Printf("Live quota: ERROR (%v)\n", rlErr)
+	} else {
+		b := rl.EffectiveBucket()
+		v := codex.EvaluateForResume(rl)
+		pct := -1
+		if b.Primary != nil {
+			pct = b.Primary.UsedPercent
+		}
+		fmt.Printf("Live quota: 5h=%d%%, canResumeNow=%t (%s)\n", pct, v.CanResumeNow, v.Reason)
+	}
+
+	store := state.NewStore(statePath)
+	var waiting int
+	_, err = store.Modify(func(st *state.State) error {
+		waiting = st.WaitingCount()
+		if waiting > 0 {
+			st.CheckRequestedAt = time.Now().UTC().UnixNano()
+			st.AddEvent("", "check_requested", "early-reset check requested via CLI")
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if waiting == 0 {
+		fmt.Println("No threads are currently in waiting_for_reset.")
+		return nil
+	}
+	fmt.Printf("Signaled daemon to immediately check %d waiting thread(s).\n", waiting)
+	return nil
 }
 
 func runProbe(cfgPath string, args []string) error {

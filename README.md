@@ -15,7 +15,7 @@ When a long overnight Codex run hits the 5-hour usage limit, work stops until so
 1. **Event-driven watcher**: Watches `$CODEX_HOME/sessions/` recursively with `fsnotify` (automatically tracking newly created `YYYY/MM/DD` directories) plus a 60-second reconciliation sweep.
 2. **Fail-closed classification**: Transitions a thread to `waiting_for_reset` *only* when the rollout confirms the latest turn stopped specifically due to a 5-hour included usage limit (`usage_limit_exceeded`). Never triggers on normal completion, manual interrupts (`turn_aborted`), approval/user-input waits, subagent/guardian threads, weekly (`secondary`) limit exhaustion, or paid-credit/unknown billing states.
 3. **On-demand sleep inhibition**: Holds `systemd-inhibit --what=sleep --mode=block` only while at least one thread is waiting for a reset, then releases it immediately so normal idle sleep and screen locking work undisturbed.
-4. **Reset verification**: Sleeps until `primary.resetsAt + reset_buffer_seconds`, then queries `codex app-server` (`account/rateLimits/read`) to confirm `ordinaryUsageAllowed == true` and included quota is available (with bounded retry backoff up to ~10 minutes if propagation lags).
+4. **Reset verification & early-reset detection**: Sleeps until `primary.resetsAt + reset_buffer_seconds`, while also polling `account/rateLimits/read` once every `early_check_interval_seconds` (default 15 minutes, zero polling when idle) so an unscheduled/early OpenAI quota reset resumes promptly without waiting out the full 5 hours. On wake, confirms `ordinaryUsageAllowed == true` and included quota is available (with bounded retry backoff up to ~10 minutes if propagation lags).
 5. **Single-shot delivery & desktop wake**: Re-checks the rollout right before sending so any manual message from desktop or phone cancels the pending resume. Persists a single-shot attempt marker atomically (`flock` + `fsync` + rename) before invoking `codex queue --thread <UUID> --resume --message "<msg>"` (sending `/goal resume` for paused Goals via `thread/goal/get`), dispatches ChatGPT Desktop's native silent `codex://threads/wake/<UUID>` handoff, and monitors the rollout for 18 seconds to confirm a new turn actually starts. Ambiguous outcomes never double-send — they transition to `needs_attention`.
 
 ## Requirements
@@ -92,6 +92,7 @@ Once the MCP server and skill are loaded, manage auto-resume in plain English fr
 - *"Arm auto-resume on this chat"* → calls `auto_resume_arm`
 - *"Disarm auto-resume"* / *"Disarm all auto-resume threads"* → calls `auto_resume_disarm`
 - *"When will this resume?"* / *"Check auto-resume status"* → calls `auto_resume_status`
+- *"My quota reset early, check now"* → calls `auto_resume_check`
 - *"Switch auto-resume to auto-all"* (or *"opt-in"*) → calls `auto_resume_set_mode`
 
 Thread IDs are resolved in tiers: explicit `thread_id` → MCP `_meta` / `CODEX_THREAD_ID` → exact in-flight rollout correlation using `correlation_hint` (failing closed with recent candidate threads if ambiguous).
@@ -101,6 +102,7 @@ Thread IDs are resolved in tiers: explicit `thread_id` → MCP `_meta` / `CODEX_
 ```bash
 codex-autoresume status                              # mode, live 5h/weekly quota, threads, events
 codex-autoresume status --json                       # machine-readable JSON status
+codex-autoresume check                               # immediately check live quota for an early reset
 codex-autoresume probe                               # read-only check of app-server, queue, desktop
 codex-autoresume arm --thread <UUID>                 # arm a specific thread
 codex-autoresume arm --thread <UUID> --message "..." # arm with custom continue message
@@ -108,6 +110,7 @@ codex-autoresume disarm --thread <UUID>              # disarm a thread (also blo
 codex-autoresume disarm --all                        # disarm all tracked threads
 codex-autoresume config --mode opt-in                # default: only explicitly armed threads
 codex-autoresume config --mode auto-all              # watch all active non-subagent desktop threads
+codex-autoresume config --early-check-interval 900   # early-reset poll interval in seconds (0 disables)
 ```
 
 ## Configuration
@@ -120,6 +123,7 @@ codex_bin = "/home/linuxbrew/.linuxbrew/bin/codex"
 codex_home = "/home/you/.codex"
 chatgpt_bin = "/home/linuxbrew/.linuxbrew/bin/chatgpt"
 reset_buffer_seconds = 45
+early_check_interval_seconds = 900
 continue_message = "Usage limit has reset. Please continue from where you left off."
 goal_resume_message = "/goal resume"
 max_resumes_per_thread = 6

@@ -227,6 +227,52 @@ func EvaluateForResume(resp *RateLimitsResponse) QuotaVerdict {
 	}
 }
 
+// EvaluateForEarlyReset verifies whether an unscheduled/early quota reset occurred before
+// the originally scheduled resetsAt time. It enforces all fail-closed EvaluateForResume rules
+// AND requires positive evidence of an actual reset (5h usage dropped below 95% or a newer
+// primary.resetsAt window) so stale pre-limit snapshots cannot false-trigger.
+func EvaluateForEarlyReset(resp *RateLimitsResponse, storedResetAt int64) QuotaVerdict {
+	v := EvaluateForResume(resp)
+	if v.Blocked || !v.CanResumeNow {
+		return v
+	}
+	b := resp.EffectiveBucket()
+	if b.Primary == nil {
+		return QuotaVerdict{
+			CanResumeNow: false,
+			Reason:       "primary window missing; cannot confirm early reset",
+		}
+	}
+	usedDropped := b.Primary.UsedPercent < 95
+	windowAdvanced := storedResetAt > 0 && b.Primary.ResetsAt != nil && *b.Primary.ResetsAt > storedResetAt
+	if !usedDropped && !windowAdvanced {
+		return QuotaVerdict{
+			CanResumeNow: false,
+			Reason:       fmt.Sprintf("no positive early-reset signal (5h=%d%%, same window)", b.Primary.UsedPercent),
+		}
+	}
+	return QuotaVerdict{
+		CanResumeNow: true,
+		Reason:       fmt.Sprintf("early quota reset verified (ordinaryUsageAllowed=true, 5h=%d%%)", b.Primary.UsedPercent),
+	}
+}
+
+// EarlierResetAt returns a new primary.resetsAt timestamp if the backend shortened the
+// reset window compared to storedResetAt; otherwise returns 0.
+func EarlierResetAt(resp *RateLimitsResponse, storedResetAt int64) int64 {
+	if resp == nil || storedResetAt <= 0 {
+		return 0
+	}
+	b := resp.EffectiveBucket()
+	if b.Primary == nil || b.Primary.ResetsAt == nil {
+		return 0
+	}
+	if *b.Primary.ResetsAt > 0 && *b.Primary.ResetsAt < storedResetAt {
+		return *b.Primary.ResetsAt
+	}
+	return 0
+}
+
 // Client talks to `codex app-server --stdio` and `codex queue`.
 type Client interface {
 	Probe(ctx context.Context) (*InitializeResult, *RateLimitsResponse, error)

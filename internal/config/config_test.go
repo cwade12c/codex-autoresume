@@ -17,9 +17,13 @@ func TestConfigRoundTripAndValidation(t *testing.T) {
 	if cfg.Mode != ModeOptIn {
 		t.Fatalf("expected default mode %q, got %q", ModeOptIn, cfg.Mode)
 	}
+	if cfg.EarlyCheckIntervalSeconds != 900 {
+		t.Fatalf("expected default EarlyCheckIntervalSeconds=900, got %d", cfg.EarlyCheckIntervalSeconds)
+	}
 
 	cfg.Mode = ModeAutoAll
 	cfg.ResetBufferSeconds = 60
+	cfg.EarlyCheckIntervalSeconds = 300
 	cfg.ContinueMessage = "Keep going # not a comment"
 	cfg.GoalResumeMessage = "/goal resume"
 	cfg.MaxResumesPerThread = 4
@@ -43,5 +47,10 @@ func TestConfigRoundTripAndValidation(t *testing.T) {
 	cfg.Mode = "bogus"
 	if err := cfg.Validate(); err == nil {
 		t.Fatalf("expected validation error for invalid mode")
+	}
+	cfg.Mode = ModeOptIn
+	cfg.EarlyCheckIntervalSeconds = -1
+	if err := cfg.Validate(); err == nil {
+		t.Fatalf("expected validation error for negative early_check_interval_seconds")
 	}
 }

@@ -21,6 +21,7 @@ type fakeClient struct {
 	mu           sync.Mutex
 	rateLimits   *codex.RateLimitsResponse
 	rateLimitErr error
+	rlReadCalls  int
 	goals        map[string]*codex.ThreadGoal
 	queueCalls   []queueCall
 	onQueue      func(threadID, msg string) (codex.QueueResult, error)
@@ -38,6 +39,7 @@ func (f *fakeClient) Probe(ctx context.Context) (*codex.InitializeResult, *codex
 func (f *fakeClient) ReadRateLimits(ctx context.Context) (*codex.RateLimitsResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.rlReadCalls++
 	return f.rateLimits, f.rateLimitErr
 }
 
@@ -414,5 +416,131 @@ func TestDaemonBackoffExhaustionAndCrashRecovery(t *testing.T) {
 	}
 	if !strings.Contains(st.Threads[tid].AttentionReason, "restarted") {
 		t.Fatalf("expected restart reason, got %q", st.Threads[tid].AttentionReason)
+	}
+}
+
+func TestDaemonEarlyResetPollingAndForcedCheck(t *testing.T) {
+	codexHome, store, _, fc, inh, d, now := setupTestEnv(t, config.ModeOptIn)
+	tid := "01a2b8f5-01c4-7d00-b64b-ae46f59d3a44"
+	rp := filepath.Join(codexHome, "sessions", "2026", "12", "27", "rollout-2026-12-27T20-00-00-"+tid+".jsonl")
+
+	// Set 5-hour reset window (18000s ahead).
+	origReset := now.Unix() + 18000
+	fc.rateLimits.RateLimits.Primary.ResetsAt = iPtr(origReset)
+
+	_, _ = store.Modify(func(st *state.State) error {
+		st.Threads[tid] = &state.ThreadState{
+			ThreadID:    tid,
+			Status:      state.StatusArmed,
+			ExplicitArm: true,
+			RolloutPath: rp,
+			ArmedAt:     *now,
+			UpdatedAt:   *now,
+		}
+		return nil
+	})
+	appendRolloutLines(t, rp, []string{
+		`{"timestamp":"2026-12-27T20:00:00Z","type":"session_meta","payload":{"id":"` + tid + `","cwd":"/tmp/early","thread_source":"user"}}`,
+		`{"timestamp":"2026-12-27T20:00:01Z","type":"event_msg","payload":{"type":"task_started","turn_id":"turn-1"}}`,
+		`{"timestamp":"2026-12-27T20:10:01Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-1","completed_at":1800000001,"error":{"message":"You’ve hit your usage limit.","codex_error_info":"usage_limit_exceeded"}}}`,
+	})
+
+	ctx := context.Background()
+	d.ProcessRollout(ctx, rp)
+	d.syncInhibitor(ctx)
+	readsBefore := fc.rlReadCalls
+
+	// +5 minutes: inside default 15m EarlyCheckIntervalSeconds -> must NOT poll yet.
+	*now = now.Add(5 * time.Minute)
+	d.CheckEarlyResets(ctx, false)
+	if fc.rlReadCalls != readsBefore {
+		t.Fatalf("expected 0 early polls at +5m (interval=15m), got %d", fc.rlReadCalls-readsBefore)
+	}
+
+	// +15 minutes: backend still at 100%, but moved resetsAt 1 hour earlier -> shorten schedule.
+	*now = now.Add(10 * time.Minute)
+	shorterReset := origReset - 3600
+	fc.rateLimits.RateLimits.Primary.ResetsAt = iPtr(shorterReset)
+	d.CheckEarlyResets(ctx, false)
+	if fc.rlReadCalls != readsBefore+1 {
+		t.Fatalf("expected 1 early poll at +15m, got %d", fc.rlReadCalls-readsBefore)
+	}
+	st, _ := store.Load()
+	if st.Threads[tid].ResetAt != shorterReset || st.Threads[tid].Status != state.StatusWaitingForReset {
+		t.Fatalf("expected shortened ResetAt=%d and still waiting, got %+v", shorterReset, st.Threads[tid])
+	}
+
+	// +20 minutes (only 5m since last poll): must NOT poll again yet.
+	*now = now.Add(5 * time.Minute)
+	d.CheckEarlyResets(ctx, false)
+	if fc.rlReadCalls != readsBefore+1 {
+		t.Fatalf("expected no poll 5m after last poll, got %d total", fc.rlReadCalls-readsBefore)
+	}
+
+	// +30 minutes: OpenAI grants an early reset (0% used, ordinaryUsageAllowed=true)!
+	*now = now.Add(10 * time.Minute)
+	fc.rateLimits = &codex.RateLimitsResponse{
+		OrdinaryUsageAllowed: bPtr(true),
+		RateLimits: codex.RateLimitSnapshot{
+			Primary:   &codex.RateLimitWindow{UsedPercent: 0, ResetsAt: iPtr(now.Unix() + 18000)},
+			Secondary: &codex.RateLimitWindow{UsedPercent: 0, ResetsAt: iPtr(now.Unix() + 604800)},
+			PlanType:  sPtr("plus"),
+		},
+	}
+	fc.onQueue = func(threadID, msg string) (codex.QueueResult, error) {
+		appendRolloutLines(t, rp, []string{
+			`{"timestamp":"2026-12-27T20:40:00Z","type":"event_msg","payload":{"type":"task_started","turn_id":"turn-early-resumed"}}`,
+		})
+		return codex.QueueResult{ExitCode: 0}, nil
+	}
+
+	d.CheckEarlyResets(ctx, false)
+	d.syncInhibitor(ctx)
+
+	if len(fc.queueCalls) != 1 {
+		t.Fatalf("expected early reset to trigger exactly 1 queue call, got %d", len(fc.queueCalls))
+	}
+	st, _ = store.Load()
+	if st.Threads[tid].Status != state.StatusArmed || st.Threads[tid].ResumeCount != 1 {
+		t.Fatalf("expected armed with resume_count=1 after early reset, got %+v", st.Threads[tid])
+	}
+	if inh.Active() {
+		t.Fatalf("expected sleep inhibitor released after early resume")
+	}
+
+	// Test forced check via CheckRequestedAt even within 2 minutes of hitting a limit.
+	*now = now.Add(5 * time.Minute)
+	fc.rateLimits = &codex.RateLimitsResponse{
+		OrdinaryUsageAllowed: bPtr(false),
+		RateLimits: codex.RateLimitSnapshot{
+			Primary:   &codex.RateLimitWindow{UsedPercent: 100, ResetsAt: iPtr(now.Unix() + 18000)},
+			Secondary: &codex.RateLimitWindow{UsedPercent: 10},
+			PlanType:  sPtr("plus"),
+		},
+	}
+	appendRolloutLines(t, rp, []string{
+		`{"timestamp":"2026-12-27T20:45:01Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-early-resumed","completed_at":1800002700,"error":{"message":"You’ve hit your usage limit.","codex_error_info":"usage_limit_exceeded"}}}`,
+	})
+	d.ProcessRollout(ctx, rp)
+
+	*now = now.Add(2 * time.Minute)
+	fc.rateLimits.OrdinaryUsageAllowed = bPtr(true)
+	fc.rateLimits.RateLimits.Primary.UsedPercent = 0
+	fc.onQueue = func(threadID, msg string) (codex.QueueResult, error) {
+		appendRolloutLines(t, rp, []string{
+			`{"timestamp":"2026-12-27T20:47:00Z","type":"event_msg","payload":{"type":"task_started","turn_id":"turn-forced-check"}}`,
+		})
+		return codex.QueueResult{ExitCode: 0}, nil
+	}
+	_, _ = store.Modify(func(st *state.State) error {
+		st.CheckRequestedAt = now.UnixNano()
+		return nil
+	})
+	if !d.consumeCheckRequest() {
+		t.Fatalf("expected consumeCheckRequest=true")
+	}
+	d.CheckEarlyResets(ctx, true)
+	if len(fc.queueCalls) != 2 {
+		t.Fatalf("expected forced check to trigger resume #2, got %d calls", len(fc.queueCalls))
 	}
 }

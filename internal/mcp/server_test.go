@@ -177,4 +177,20 @@ func TestMCPProtocolAndThreadResolution(t *testing.T) {
 	if st.Threads[tid1].Status != state.StatusDisarmed || !st.Threads[tid1].ExplicitDisarm {
 		t.Fatalf("expected %s disarmed, got %+v", tid1, st.Threads[tid1])
 	}
+
+	// 8. auto_resume_check signals CheckRequestedAt when a thread is waiting.
+	_, _ = state.NewStore(statePath).Modify(func(st *state.State) error {
+		st.Threads[tid2].Status = state.StatusWaitingForReset
+		return nil
+	})
+	checkReq := `{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"auto_resume_check","arguments":{}}}`
+	resp = srv.HandleMessage(ctx, []byte(checkReq))
+	tr = resp.Result.(toolResult)
+	if tr.IsError || !strings.Contains(tr.Content[0].Text, "Signaled") {
+		t.Fatalf("unexpected auto_resume_check result: %+v", tr)
+	}
+	st2, _ := state.NewStore(statePath).Load()
+	if st2.CheckRequestedAt == 0 {
+		t.Fatalf("expected CheckRequestedAt to be set by auto_resume_check")
+	}
 }
