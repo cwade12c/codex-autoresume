@@ -180,6 +180,12 @@ func runArm(cfgPath, statePath string, args []string) error {
 		t.Status = state.StatusArmed
 		t.ExplicitArm = true
 		t.ExplicitDisarm = false
+		t.ResumeCount = 0
+		t.WaitingSince = time.Time{}
+		t.ResetAt = 0
+		t.ScheduledResumeAt = 0
+		t.NextCheckAt = 0
+		t.RetryCount = 0
 		if strings.TrimSpace(message) != "" {
 			t.CustomMessage = strings.TrimSpace(message)
 		}
@@ -194,13 +200,13 @@ func runArm(cfgPath, statePath string, args []string) error {
 		t.UpdatedAt = now
 		t.AttentionReason = ""
 		t.LastError = ""
-		st.AddEvent(threadID, "armed", "armed via CLI")
+		st.AddEvent(threadID, "armed", fmt.Sprintf("armed via CLI; resume counter reset to 0/%d", cfg.MaxResumesPerThread))
 		return nil
 	})
 	if err != nil {
 		return err
 	}
-	fmt.Printf("Armed thread %s (%s)\n", threadID, rp)
+	fmt.Printf("Armed thread %s (resumes=0/%d, %s)\n", threadID, cfg.MaxResumesPerThread, rp)
 	return nil
 }
 

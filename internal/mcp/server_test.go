@@ -193,4 +193,30 @@ func TestMCPProtocolAndThreadResolution(t *testing.T) {
 	if st2.CheckRequestedAt == 0 {
 		t.Fatalf("expected CheckRequestedAt to be set by auto_resume_check")
 	}
+
+	// 9. Re-arming via MCP resets resume_count to 0 and clears needs_attention.
+	_, _ = state.NewStore(statePath).Modify(func(st *state.State) error {
+		st.Threads[tid2].Status = state.StatusNeedsAttention
+		st.Threads[tid2].ResumeCount = 6
+		st.Threads[tid2].AttentionReason = "max_resumes_per_thread (6) reached"
+		return nil
+	})
+	rearmReq, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      10,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name":      "auto_resume_arm",
+			"arguments": map[string]any{"thread_id": tid2},
+		},
+	})
+	resp = srv.HandleMessage(ctx, rearmReq)
+	tr = resp.Result.(toolResult)
+	if tr.IsError {
+		t.Fatalf("re-arm failed: %+v", tr)
+	}
+	st3, _ := state.NewStore(statePath).Load()
+	if st3.Threads[tid2].Status != state.StatusArmed || st3.Threads[tid2].ResumeCount != 0 || st3.Threads[tid2].AttentionReason != "" {
+		t.Fatalf("expected re-arm to reset count to 0 and clear attention, got %+v", st3.Threads[tid2])
+	}
 }

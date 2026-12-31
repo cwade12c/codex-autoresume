@@ -203,7 +203,7 @@ func toolDefinitions() []map[string]any {
 	return []map[string]any{
 		{
 			"name":        "auto_resume_arm",
-			"description": "Arm a Codex thread to automatically continue when the 5-hour usage limit resets. If thread_id is omitted, resolves the current thread via metadata or in-flight rollout correlation (pass a unique correlation_hint when omitting thread_id for reliable correlation).",
+			"description": "Arm (or re-arm) a Codex thread to automatically continue when the 5-hour usage limit resets, resetting its resume counter to 0 and clearing any needs_attention state. If thread_id is omitted, resolves the current thread via metadata or in-flight rollout correlation (pass a unique correlation_hint when omitting thread_id for reliable correlation).",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -317,6 +317,12 @@ func (s *Server) handleToolCall(ctx context.Context, params toolCallParams) tool
 			t.Status = state.StatusArmed
 			t.ExplicitArm = true
 			t.ExplicitDisarm = false
+			t.ResumeCount = 0
+			t.WaitingSince = time.Time{}
+			t.ResetAt = 0
+			t.ScheduledResumeAt = 0
+			t.NextCheckAt = 0
+			t.RetryCount = 0
 			if strings.TrimSpace(args.Message) != "" {
 				t.CustomMessage = strings.TrimSpace(args.Message)
 			}
@@ -331,7 +337,7 @@ func (s *Server) handleToolCall(ctx context.Context, params toolCallParams) tool
 			t.UpdatedAt = now
 			t.AttentionReason = ""
 			t.LastError = ""
-			st.AddEvent(tid, "armed", fmt.Sprintf("armed via MCP (%s)", source))
+			st.AddEvent(tid, "armed", fmt.Sprintf("armed via MCP (%s); resume counter reset to 0/%d", source, cfg.MaxResumesPerThread))
 			return nil
 		})
 		if err != nil {
@@ -341,8 +347,8 @@ func (s *Server) handleToolCall(ctx context.Context, params toolCallParams) tool
 		if titles[tid] != "" {
 			titlePart = fmt.Sprintf(" (%s)", titles[tid])
 		}
-		return okResult(fmt.Sprintf("Armed auto-resume for thread %s%s [resolved via %s].\nMode: %s\nIf this thread hits the 5-hour usage limit, codex-autoresume will wait for the reset + %ds buffer, verify included quota, and send a single continuation (or /goal resume for paused Goals).",
-			tid, titlePart, source, cfg.Mode, cfg.ResetBufferSeconds))
+		return okResult(fmt.Sprintf("Armed auto-resume for thread %s%s [resolved via %s].\nMode: %s | Resumes: 0/%d\nIf this thread hits the 5-hour usage limit, codex-autoresume will wait for the reset + %ds buffer, verify included quota, and send a single continuation (or /goal resume for paused Goals).",
+			tid, titlePart, source, cfg.Mode, cfg.MaxResumesPerThread, cfg.ResetBufferSeconds))
 
 	case "auto_resume_disarm":
 		var args struct {

@@ -89,7 +89,7 @@ Restart ChatGPT Desktop once so it loads the new MCP server and skill.
 
 Once the MCP server and skill are loaded, manage auto-resume in plain English from any chat:
 
-- *"Arm auto-resume on this chat"* → calls `auto_resume_arm`
+- *"Arm auto-resume on this chat"* / *"Re-arm / reset auto-resume counter"* → calls `auto_resume_arm` (also resets `resume_count` to `0` and clears `needs_attention`)
 - *"Disarm auto-resume"* / *"Disarm all auto-resume threads"* → calls `auto_resume_disarm`
 - *"When will this resume?"* / *"Check auto-resume status"* → calls `auto_resume_status`
 - *"My quota reset early, check now"* → calls `auto_resume_check`

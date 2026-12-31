@@ -11,8 +11,8 @@ Use the `codex_auto_resume` MCP server tools whenever the user asks to arm, disa
 
 ## Tool Mapping
 
-- **"arm auto-resume on this chat"** / **"auto-continue if we hit the limit"** / **"arm this thread"**:
-  - Call `auto_resume_arm`.
+- **"arm auto-resume on this chat"** / **"re-arm auto-resume"** / **"reset auto-resume counter"** / **"auto-continue if we hit the limit"**:
+  - Call `auto_resume_arm` (this also resets the thread's resume counter to `0` and clears any `needs_attention` pause).
   - If you know the exact current thread UUID, pass `thread_id`.
   - Otherwise, omit `thread_id` and ALWAYS pass a short random `correlation_hint` (for example `"arm-7f3k9p2q"`) so the server can uniquely match this in-flight tool call to the current rollout file.
   - If the user asks for a custom continuation message, pass `message`.
