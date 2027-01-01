@@ -15,11 +15,12 @@ import (
 type ThreadStatus string
 
 const (
-	StatusArmed           ThreadStatus = "armed"
-	StatusWaitingForReset ThreadStatus = "waiting_for_reset"
-	StatusResuming        ThreadStatus = "resuming"
-	StatusNeedsAttention  ThreadStatus = "needs_attention"
-	StatusDisarmed        ThreadStatus = "disarmed"
+	StatusArmed                 ThreadStatus = "armed"
+	StatusWaitingForReset       ThreadStatus = "waiting_for_reset"
+	StatusWaitingForWeeklyReset ThreadStatus = "waiting_for_weekly_reset"
+	StatusResuming              ThreadStatus = "resuming"
+	StatusNeedsAttention        ThreadStatus = "needs_attention"
+	StatusDisarmed              ThreadStatus = "disarmed"
 )
 
 const MaxRecentEvents = 50
@@ -93,11 +94,23 @@ func (s *State) AddEvent(threadID, kind, detail string) {
 	}
 }
 
-// WaitingCount returns the number of threads currently in waiting_for_reset.
+// WaitingCount returns the number of threads currently in waiting_for_reset (5-hour waits).
+// Only 5-hour waits hold systemd sleep inhibition; multi-day weekly waits let the machine sleep normally.
 func (s *State) WaitingCount() int {
 	n := 0
 	for _, t := range s.Threads {
 		if t.Status == StatusWaitingForReset {
+			n++
+		}
+	}
+	return n
+}
+
+// AnyWaitingCount returns the number of threads waiting on either a 5-hour or weekly reset.
+func (s *State) AnyWaitingCount() int {
+	n := 0
+	for _, t := range s.Threads {
+		if t.Status == StatusWaitingForReset || t.Status == StatusWaitingForWeeklyReset {
 			n++
 		}
 	}

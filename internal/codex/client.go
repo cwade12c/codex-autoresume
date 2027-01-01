@@ -78,18 +78,19 @@ type InitializeResult struct {
 	PlatformOS     string `json:"platformOs"`
 }
 
-// QuotaVerdict describes whether included usage is ready, waiting on 5h reset, or blocked fail-closed.
+// QuotaVerdict describes whether included usage is ready, waiting on 5h/weekly reset, or blocked fail-closed.
 type QuotaVerdict struct {
-	CanResumeNow bool
-	CanWaitFor5h bool
-	Blocked      bool
-	ResetsAt     int64
-	Reason       string
+	CanResumeNow     bool
+	CanWaitFor5h     bool
+	CanWaitForWeekly bool
+	Blocked          bool
+	ResetsAt         int64
+	Reason           string
 }
 
-// EvaluateForWait checks live quota before entering waiting_for_reset.
-// Fail-closed on weekly exhaustion, spend-control/credits depletion, or unknown billing states.
-func EvaluateForWait(resp *RateLimitsResponse, rolloutResetsAt int64) QuotaVerdict {
+// EvaluateForWait checks live quota before entering waiting_for_reset (5h) or waiting_for_weekly_reset.
+// Fail-closed on spend-control/credits depletion or unknown billing states.
+func EvaluateForWait(resp *RateLimitsResponse, rolloutResetsAt, rolloutSecondaryResetsAt int64) QuotaVerdict {
 	if resp == nil {
 		if rolloutResetsAt > 0 {
 			return QuotaVerdict{
@@ -98,16 +99,17 @@ func EvaluateForWait(resp *RateLimitsResponse, rolloutResetsAt int64) QuotaVerdi
 				Reason:       "live rateLimits unavailable; using rollout reset timestamp",
 			}
 		}
+		if rolloutSecondaryResetsAt > 0 {
+			return QuotaVerdict{
+				CanWaitForWeekly: true,
+				ResetsAt:         rolloutSecondaryResetsAt,
+				Reason:           "live rateLimits unavailable; using rollout weekly reset timestamp",
+			}
+		}
 		return QuotaVerdict{Blocked: true, Reason: "unable to determine rate limit reset time"}
 	}
 
 	b := resp.EffectiveBucket()
-	if b.Secondary != nil && b.Secondary.UsedPercent >= 100 {
-		return QuotaVerdict{
-			Blocked: true,
-			Reason:  fmt.Sprintf("weekly limit exhausted (%d%% used)", b.Secondary.UsedPercent),
-		}
-	}
 	if b.SpendControlReached != nil && *b.SpendControlReached {
 		return QuotaVerdict{
 			Blocked: true,
@@ -127,6 +129,26 @@ func EvaluateForWait(resp *RateLimitsResponse, rolloutResetsAt int64) QuotaVerdi
 		return QuotaVerdict{
 			Blocked: true,
 			Reason:  "unknown billing plan type (fail-closed)",
+		}
+	}
+
+	if b.Secondary != nil && b.Secondary.UsedPercent >= 100 {
+		var weeklyReset int64
+		if b.Secondary.ResetsAt != nil && *b.Secondary.ResetsAt > 0 {
+			weeklyReset = *b.Secondary.ResetsAt
+		} else if rolloutSecondaryResetsAt > 0 {
+			weeklyReset = rolloutSecondaryResetsAt
+		}
+		if weeklyReset == 0 {
+			return QuotaVerdict{
+				Blocked: true,
+				Reason:  fmt.Sprintf("weekly limit exhausted (%d%% used) and no resetsAt available", b.Secondary.UsedPercent),
+			}
+		}
+		return QuotaVerdict{
+			CanWaitForWeekly: true,
+			ResetsAt:         weeklyReset,
+			Reason:           fmt.Sprintf("weekly limit exhausted (%d%% used); waiting without sleep-inhibit (checking periodically for early resets)", b.Secondary.UsedPercent),
 		}
 	}
 
@@ -228,15 +250,61 @@ func EvaluateForResume(resp *RateLimitsResponse) QuotaVerdict {
 }
 
 // EvaluateForEarlyReset verifies whether an unscheduled/early quota reset occurred before
-// the originally scheduled resetsAt time. It enforces all fail-closed EvaluateForResume rules
-// AND requires positive evidence of an actual reset (5h usage dropped below 95% or a newer
-// primary.resetsAt window) so stale pre-limit snapshots cannot false-trigger.
-func EvaluateForEarlyReset(resp *RateLimitsResponse, storedResetAt int64) QuotaVerdict {
+// the originally scheduled resetsAt time (for either a 5h or weekly wait). It enforces all
+// fail-closed EvaluateForResume rules AND requires positive evidence of an actual reset so
+// stale pre-limit snapshots cannot false-trigger.
+func EvaluateForEarlyReset(resp *RateLimitsResponse, storedResetAt int64, isWeeklyWait bool) QuotaVerdict {
+	b := resp.EffectiveBucket()
+	// When already waiting on a weekly reset, weekly >= 100% simply means the reset hasn't
+	// happened yet (keep waiting, do not escalate to Blocked/needs_attention).
+	if isWeeklyWait && resp != nil && b.Secondary != nil && b.Secondary.UsedPercent >= 100 {
+		if b.SpendControlReached != nil && *b.SpendControlReached {
+			return QuotaVerdict{Blocked: true, Reason: "spend control limit reached"}
+		}
+		if b.RateLimitReachedType != nil && strings.Contains(strings.ToLower(*b.RateLimitReachedType), "credits_depleted") {
+			return QuotaVerdict{Blocked: true, Reason: fmt.Sprintf("credits depleted (%s)", *b.RateLimitReachedType)}
+		}
+		return QuotaVerdict{
+			CanResumeNow: false,
+			Reason:       fmt.Sprintf("weekly limit still exhausted (%d%% used)", b.Secondary.UsedPercent),
+		}
+	}
+
 	v := EvaluateForResume(resp)
 	if v.Blocked || !v.CanResumeNow {
 		return v
 	}
-	b := resp.EffectiveBucket()
+	if isWeeklyWait {
+		if b.Secondary == nil {
+			return QuotaVerdict{
+				CanResumeNow: false,
+				Reason:       "secondary (weekly) window missing; cannot confirm early weekly reset",
+			}
+		}
+		weeklyDropped := b.Secondary.UsedPercent < 95
+		weeklyAdvanced := storedResetAt > 0 && b.Secondary.ResetsAt != nil && *b.Secondary.ResetsAt > storedResetAt
+		if !weeklyDropped && !weeklyAdvanced {
+			return QuotaVerdict{
+				CanResumeNow: false,
+				Reason:       fmt.Sprintf("no positive early weekly-reset signal (weekly=%d%%, same window)", b.Secondary.UsedPercent),
+			}
+		}
+		if b.Primary != nil && b.Primary.UsedPercent >= 95 {
+			return QuotaVerdict{
+				CanResumeNow: false,
+				Reason:       fmt.Sprintf("5h window still near limit (%d%%)", b.Primary.UsedPercent),
+			}
+		}
+		primaryPct := 0
+		if b.Primary != nil {
+			primaryPct = b.Primary.UsedPercent
+		}
+		return QuotaVerdict{
+			CanResumeNow: true,
+			Reason:       fmt.Sprintf("early weekly quota reset verified (ordinaryUsageAllowed=true, 5h=%d%%, weekly=%d%%)", primaryPct, b.Secondary.UsedPercent),
+		}
+	}
+
 	if b.Primary == nil {
 		return QuotaVerdict{
 			CanResumeNow: false,
@@ -257,18 +325,24 @@ func EvaluateForEarlyReset(resp *RateLimitsResponse, storedResetAt int64) QuotaV
 	}
 }
 
-// EarlierResetAt returns a new primary.resetsAt timestamp if the backend shortened the
+// EarlierResetAt returns a new resetsAt timestamp if the backend shortened the
 // reset window compared to storedResetAt; otherwise returns 0.
-func EarlierResetAt(resp *RateLimitsResponse, storedResetAt int64) int64 {
+func EarlierResetAt(resp *RateLimitsResponse, storedResetAt int64, isWeeklyWait bool) int64 {
 	if resp == nil || storedResetAt <= 0 {
 		return 0
 	}
 	b := resp.EffectiveBucket()
-	if b.Primary == nil || b.Primary.ResetsAt == nil {
+	var win *RateLimitWindow
+	if isWeeklyWait {
+		win = b.Secondary
+	} else {
+		win = b.Primary
+	}
+	if win == nil || win.ResetsAt == nil {
 		return 0
 	}
-	if *b.Primary.ResetsAt > 0 && *b.Primary.ResetsAt < storedResetAt {
-		return *b.Primary.ResetsAt
+	if *win.ResetsAt > 0 && *win.ResetsAt < storedResetAt {
+		return *win.ResetsAt
 	}
 	return 0
 }

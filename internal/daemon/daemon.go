@@ -246,6 +246,14 @@ func (d *Daemon) addRecursiveWatches(w *fsnotify.Watcher, root string) {
 	})
 }
 
+func isWaitingStatus(st state.ThreadStatus) bool {
+	return st == state.StatusWaitingForReset || st == state.StatusWaitingForWeeklyReset
+}
+
+func isUsageLimitOutcome(o rollout.Outcome) bool {
+	return o == rollout.OutcomeUsageLimit5h || o == rollout.OutcomeUsageLimitWeekly
+}
+
 func (d *Daemon) nextWaitDuration() time.Duration {
 	st, err := d.Store.Load()
 	if err != nil {
@@ -254,7 +262,7 @@ func (d *Daemon) nextWaitDuration() time.Duration {
 	now := d.Now().Unix()
 	var earliest int64
 	for _, th := range st.Threads {
-		if th.Status != state.StatusWaitingForReset {
+		if !isWaitingStatus(th.Status) {
 			continue
 		}
 		target := th.NextCheckAt
@@ -395,7 +403,7 @@ func (d *Daemon) ProcessRollout(ctx context.Context, rolloutPath string) {
 		return
 	}
 
-	isExplicitlyArmed := th != nil && (th.ExplicitArm || th.Status == state.StatusArmed || th.Status == state.StatusWaitingForReset || th.Status == state.StatusResuming)
+	isExplicitlyArmed := th != nil && (th.ExplicitArm || th.Status == state.StatusArmed || isWaitingStatus(th.Status) || th.Status == state.StatusResuming)
 	if cfg.Mode == config.ModeOptIn && !isExplicitlyArmed {
 		return
 	}
@@ -418,13 +426,13 @@ func (d *Daemon) ProcessRollout(ctx context.Context, rolloutPath string) {
 	titles := rollout.LoadTitles(cfg.CodexHome)
 	title := titles[tid]
 
-	// Case 1: Already waiting for reset — verify no newer user activity superseded it.
-	if th != nil && th.Status == state.StatusWaitingForReset {
-		if analysis.Outcome != rollout.OutcomeUsageLimit5h || analysis.LimitEventKey != th.LastLimitEventKey {
+	// Case 1: Already waiting for reset (5h or weekly) — verify no newer user activity superseded it.
+	if th != nil && isWaitingStatus(th.Status) {
+		if !isUsageLimitOutcome(analysis.Outcome) || analysis.LimitEventKey != th.LastLimitEventKey {
 			d.Logger.Printf("thread %s: canceling pending wait (rollout state changed to %s)", tid, analysis.Outcome)
 			_, _ = d.Store.Modify(func(cur *state.State) error {
 				t := cur.Threads[tid]
-				if t == nil || t.Status != state.StatusWaitingForReset {
+				if t == nil || !isWaitingStatus(t.Status) {
 					return nil
 				}
 				t.RolloutPath = rolloutPath
@@ -453,8 +461,8 @@ func (d *Daemon) ProcessRollout(ctx context.Context, rolloutPath string) {
 				}
 				return nil
 			})
-			// If it changed into a BRAND NEW 5h limit event, fall through below to evaluate it.
-			if analysis.Outcome != rollout.OutcomeUsageLimit5h {
+			// If it changed into a BRAND NEW limit event, fall through below to evaluate it.
+			if !isUsageLimitOutcome(analysis.Outcome) {
 				return
 			}
 			st, err = d.Store.Load()
@@ -489,33 +497,10 @@ func (d *Daemon) ProcessRollout(ctx context.Context, rolloutPath string) {
 		return
 	}
 
-	// Case 3: Weekly limit detected in rollout -> fail closed.
-	if analysis.Outcome == rollout.OutcomeUsageLimitWeekly {
-		if th != nil && th.Status == state.StatusArmed && th.LastProcessedOffset != analysis.LastTerminalOffset {
-			reason := "weekly usage limit exhausted (fail-closed; will not auto-resume)"
-			d.Logger.Printf("thread %s: %s", tid, reason)
-			_, _ = d.Store.Modify(func(cur *state.State) error {
-				t := cur.Threads[tid]
-				if t == nil {
-					return nil
-				}
-				t.Status = state.StatusNeedsAttention
-				t.AttentionReason = reason
-				t.LastProcessedOffset = analysis.LastTerminalOffset
-				t.UpdatedAt = d.Now()
-				cur.AddEvent(tid, "needs_attention", reason)
-				return nil
-			})
-			d.sendNotification(ctx, cfg.NotifyURL, "Codex Auto-Resume: Needs Attention",
-				fmt.Sprintf("Thread %s hit weekly usage limit and will not auto-resume.", shortID(tid)), "high")
-		}
-		return
-	}
-
-	// Case 4: Only proceed on confirmed 5-hour usage limit exhaustion!
+	// Case 3: Only proceed on confirmed 5-hour or weekly usage limit exhaustion!
 	// Normal completion, manual interrupt, approval/user-input wait, in-progress, and other errors
 	// ALL fail closed here.
-	if analysis.Outcome != rollout.OutcomeUsageLimit5h || analysis.LimitEventKey == "" {
+	if !isUsageLimitOutcome(analysis.Outcome) || analysis.LimitEventKey == "" {
 		return
 	}
 
@@ -586,33 +571,70 @@ func (d *Daemon) ProcessRollout(ctx context.Context, rolloutPath string) {
 	if rlErr != nil {
 		d.Logger.Printf("thread %s: live rateLimits probe failed (%v); falling back to rollout timestamp", tid, rlErr)
 	}
-	verdict := codex.EvaluateForWait(rl, analysis.RolloutResetsAt)
-	if verdict.Blocked || !verdict.CanWaitFor5h {
-		d.Logger.Printf("thread %s: fail-closed on rate limit check: %s", tid, verdict.Reason)
-		if th != nil && th.ExplicitArm {
-			_, _ = d.Store.Modify(func(cur *state.State) error {
-				t := cur.Threads[tid]
-				if t == nil {
-					return nil
-				}
-				t.Status = state.StatusNeedsAttention
-				t.AttentionReason = verdict.Reason
-				t.LastLimitEventKey = analysis.LimitEventKey
-				t.LastProcessedOffset = analysis.LastTerminalOffset
-				t.UpdatedAt = d.Now()
-				cur.AddEvent(tid, "needs_attention", verdict.Reason)
-				return nil
-			})
-			d.sendNotification(ctx, cfg.NotifyURL, "Codex Auto-Resume: Blocked",
-				fmt.Sprintf("Thread %s will not auto-resume: %s", shortID(tid), verdict.Reason), "high")
-		}
-		return
-	}
 
 	now := d.Now()
-	scheduled := verdict.ResetsAt + int64(cfg.ResetBufferSeconds)
-	if scheduled < now.Unix() {
-		scheduled = now.Unix() + 2
+	isWeeklyRollout := analysis.Outcome == rollout.OutcomeUsageLimitWeekly
+	storedHint := analysis.RolloutResetsAt
+	if isWeeklyRollout {
+		storedHint = analysis.RolloutSecondaryResetsAt
+	}
+
+	// If the limit event happened at least reset_buffer_seconds ago and live quota is ALREADY
+	// reset (e.g., thread re-armed after an early/holiday reset), schedule immediate resume.
+	alreadyReset := false
+	if rlErr == nil && !analysis.LastTerminalTime.IsZero() && now.Sub(analysis.LastTerminalTime) >= time.Duration(cfg.ResetBufferSeconds)*time.Second {
+		if earlyV := codex.EvaluateForEarlyReset(rl, storedHint, isWeeklyRollout); earlyV.CanResumeNow {
+			alreadyReset = true
+		}
+	}
+
+	var targetStatus state.ThreadStatus
+	var resetsAt, scheduled int64
+	var limitKind string
+
+	if alreadyReset {
+		targetStatus = state.StatusWaitingForReset
+		if isWeeklyRollout {
+			targetStatus = state.StatusWaitingForWeeklyReset
+		}
+		resetsAt = now.Unix()
+		scheduled = now.Unix()
+		limitKind = "already-reset limit"
+	} else {
+		verdict := codex.EvaluateForWait(rl, analysis.RolloutResetsAt, analysis.RolloutSecondaryResetsAt)
+		if verdict.Blocked || (!verdict.CanWaitFor5h && !verdict.CanWaitForWeekly) {
+			d.Logger.Printf("thread %s: fail-closed on rate limit check: %s", tid, verdict.Reason)
+			if th != nil && th.ExplicitArm {
+				_, _ = d.Store.Modify(func(cur *state.State) error {
+					t := cur.Threads[tid]
+					if t == nil {
+						return nil
+					}
+					t.Status = state.StatusNeedsAttention
+					t.AttentionReason = verdict.Reason
+					t.LastLimitEventKey = analysis.LimitEventKey
+					t.LastProcessedOffset = analysis.LastTerminalOffset
+					t.UpdatedAt = now
+					cur.AddEvent(tid, "needs_attention", verdict.Reason)
+					return nil
+				})
+				d.sendNotification(ctx, cfg.NotifyURL, "Codex Auto-Resume: Blocked",
+					fmt.Sprintf("Thread %s will not auto-resume: %s", shortID(tid), verdict.Reason), "high")
+			}
+			return
+		}
+		resetsAt = verdict.ResetsAt
+		scheduled = resetsAt + int64(cfg.ResetBufferSeconds)
+		if scheduled < now.Unix() {
+			scheduled = now.Unix() + 2
+		}
+		if verdict.CanWaitForWeekly || (rlErr != nil && isWeeklyRollout) {
+			targetStatus = state.StatusWaitingForWeeklyReset
+			limitKind = "weekly limit"
+		} else {
+			targetStatus = state.StatusWaitingForReset
+			limitKind = "5h limit"
+		}
 	}
 
 	_, err = d.Store.Modify(func(cur *state.State) error {
@@ -630,7 +652,7 @@ func (d *Daemon) ProcessRollout(ctx context.Context, rolloutPath string) {
 		if t.LastAttemptLimitEventKey == analysis.LimitEventKey || t.LastResumedLimitEventKey == analysis.LimitEventKey {
 			return nil
 		}
-		t.Status = state.StatusWaitingForReset
+		t.Status = targetStatus
 		t.IsPausedGoal = isPausedGoal
 		t.RolloutPath = rolloutPath
 		if analysis.CWD != "" {
@@ -640,7 +662,7 @@ func (d *Daemon) ProcessRollout(ctx context.Context, rolloutPath string) {
 			t.Title = title
 		}
 		t.WaitingSince = now
-		t.ResetAt = verdict.ResetsAt
+		t.ResetAt = resetsAt
 		t.ScheduledResumeAt = scheduled
 		t.NextCheckAt = scheduled
 		t.RetryCount = 0
@@ -654,26 +676,45 @@ func (d *Daemon) ProcessRollout(ctx context.Context, rolloutPath string) {
 		if isPausedGoal {
 			kindDesc = "paused Goal (/goal resume)"
 		}
-		cur.AddEvent(tid, "waiting_for_reset", fmt.Sprintf("5h limit hit (%s); resume scheduled for %s",
-			kindDesc, time.Unix(scheduled, 0).Local().Format(time.RFC3339)))
+		if alreadyReset {
+			cur.AddEvent(tid, "early_reset_detected", fmt.Sprintf("%s (%s); live quota already reset — resuming immediately", limitKind, kindDesc))
+		} else if targetStatus == state.StatusWaitingForWeeklyReset {
+			cur.AddEvent(tid, "waiting_for_weekly_reset", fmt.Sprintf("weekly limit hit (%s); polling every %ds for early resets (no sleep-inhibit; scheduled %s)",
+				kindDesc, cfg.EarlyCheckIntervalSeconds, time.Unix(scheduled, 0).Local().Format(time.RFC3339)))
+		} else {
+			cur.AddEvent(tid, "waiting_for_reset", fmt.Sprintf("5h limit hit (%s); resume scheduled for %s",
+				kindDesc, time.Unix(scheduled, 0).Local().Format(time.RFC3339)))
+		}
 		return nil
 	})
 	if err != nil {
-		d.Logger.Printf("thread %s: failed to persist waiting_for_reset: %v", tid, err)
+		d.Logger.Printf("thread %s: failed to persist %s: %v", tid, targetStatus, err)
 		return
 	}
 
-	d.Logger.Printf("thread %s: waiting_for_reset (goal=%t, resetsAt=%s, scheduled=%s)",
-		tid, isPausedGoal,
-		time.Unix(verdict.ResetsAt, 0).Local().Format("15:04:05"),
-		time.Unix(scheduled, 0).Local().Format("15:04:05"))
+	if alreadyReset {
+		d.Logger.Printf("thread %s: live quota already reset for %s; resuming immediately", tid, limitKind)
+		d.attemptResume(ctx, tid)
+		return
+	}
 
-	d.sendNotification(ctx, cfg.NotifyURL, "Codex Auto-Resume: Waiting for Reset",
-		fmt.Sprintf("Thread %s hit 5h limit. Scheduled auto-resume at %s.",
-			shortID(tid), time.Unix(scheduled, 0).Local().Format("3:04 PM")), "default")
+	d.Logger.Printf("thread %s: %s (goal=%t, resetsAt=%s, scheduled=%s)",
+		tid, targetStatus, isPausedGoal,
+		time.Unix(resetsAt, 0).Local().Format("2006-01-02 15:04:05"),
+		time.Unix(scheduled, 0).Local().Format("2006-01-02 15:04:05"))
+
+	if targetStatus == state.StatusWaitingForWeeklyReset {
+		d.sendNotification(ctx, cfg.NotifyURL, "Codex Auto-Resume: Weekly Limit (Watching for Early Reset)",
+			fmt.Sprintf("Thread %s hit weekly limit (resets %s). PC can sleep normally; will check for early resets while awake.",
+				shortID(tid), time.Unix(scheduled, 0).Local().Format("Mon Jan 2 3:04 PM")), "default")
+	} else {
+		d.sendNotification(ctx, cfg.NotifyURL, "Codex Auto-Resume: Waiting for Reset",
+			fmt.Sprintf("Thread %s hit 5h limit. Scheduled auto-resume at %s.",
+				shortID(tid), time.Unix(scheduled, 0).Local().Format("3:04 PM")), "default")
+	}
 }
 
-// ProcessDueThreads checks all threads in waiting_for_reset whose NextCheckAt <= now.
+// ProcessDueThreads checks all threads in waiting_for_reset / waiting_for_weekly_reset whose NextCheckAt <= now.
 func (d *Daemon) ProcessDueThreads(ctx context.Context) {
 	st, err := d.Store.Load()
 	if err != nil {
@@ -682,7 +723,7 @@ func (d *Daemon) ProcessDueThreads(ctx context.Context) {
 	nowUnix := d.Now().Unix()
 	var due []string
 	for tid, th := range st.Threads {
-		if th.Status != state.StatusWaitingForReset {
+		if !isWaitingStatus(th.Status) {
 			continue
 		}
 		target := th.NextCheckAt
@@ -729,7 +770,7 @@ func (d *Daemon) CheckEarlyResets(ctx context.Context, force bool) {
 
 	var waiting []*state.ThreadState
 	for _, th := range st.Threads {
-		if th.Status != state.StatusWaitingForReset || th.ExplicitDisarm {
+		if !isWaitingStatus(th.Status) || th.ExplicitDisarm {
 			continue
 		}
 		target := th.NextCheckAt
@@ -786,18 +827,19 @@ func (d *Daemon) CheckEarlyResets(ctx context.Context, force bool) {
 
 	var toResume []string
 	for _, th := range eligible {
-		v := codex.EvaluateForEarlyReset(rl, th.ResetAt)
+		isWeekly := th.Status == state.StatusWaitingForWeeklyReset
+		v := codex.EvaluateForEarlyReset(rl, th.ResetAt, isWeekly)
 		if v.Blocked {
 			d.markNeedsAttention(ctx, cfg, th.ThreadID, "early-reset check blocked: "+v.Reason)
 			continue
 		}
 		if v.CanResumeNow {
-			origSched := time.Unix(th.ScheduledResumeAt, 0).Local().Format("15:04:05")
+			origSched := time.Unix(th.ScheduledResumeAt, 0).Local().Format("2006-01-02 15:04:05")
 			d.Logger.Printf("thread %s: early quota reset detected (%s; originally scheduled %s) — resuming now",
 				th.ThreadID, v.Reason, origSched)
 			_, _ = d.Store.Modify(func(cur *state.State) error {
 				t := cur.Threads[th.ThreadID]
-				if t == nil || t.Status != state.StatusWaitingForReset {
+				if t == nil || !isWaitingStatus(t.Status) {
 					return nil
 				}
 				t.NextCheckAt = nowUnix
@@ -810,18 +852,18 @@ func (d *Daemon) CheckEarlyResets(ctx context.Context, force bool) {
 		}
 
 		// Not yet reset, but check if backend shortened the reset window.
-		if earlier := codex.EarlierResetAt(rl, th.ResetAt); earlier > 0 {
+		if earlier := codex.EarlierResetAt(rl, th.ResetAt, isWeekly); earlier > 0 {
 			newSched := earlier + int64(cfg.ResetBufferSeconds)
 			if newSched < nowUnix {
 				newSched = nowUnix + 2
 			}
 			d.Logger.Printf("thread %s: reset window moved earlier (%s -> %s)",
 				th.ThreadID,
-				time.Unix(th.ResetAt, 0).Local().Format("15:04:05"),
-				time.Unix(earlier, 0).Local().Format("15:04:05"))
+				time.Unix(th.ResetAt, 0).Local().Format("2006-01-02 15:04:05"),
+				time.Unix(earlier, 0).Local().Format("2006-01-02 15:04:05"))
 			_, _ = d.Store.Modify(func(cur *state.State) error {
 				t := cur.Threads[th.ThreadID]
-				if t == nil || t.Status != state.StatusWaitingForReset {
+				if t == nil || !isWaitingStatus(t.Status) {
 					return nil
 				}
 				t.ResetAt = earlier
@@ -862,7 +904,7 @@ func (d *Daemon) attemptResume(ctx context.Context, tid string) {
 		return
 	}
 	th := st.Threads[tid]
-	if th == nil || th.Status != state.StatusWaitingForReset || th.ExplicitDisarm {
+	if th == nil || !isWaitingStatus(th.Status) || th.ExplicitDisarm {
 		return
 	}
 
@@ -880,11 +922,11 @@ func (d *Daemon) attemptResume(ctx context.Context, tid string) {
 		d.markNeedsAttention(ctx, cfg, tid, fmt.Sprintf("failed to inspect rollout before resume: %v", err))
 		return
 	}
-	if analysis.Outcome != rollout.OutcomeUsageLimit5h || analysis.LimitEventKey != th.LastLimitEventKey {
+	if !isUsageLimitOutcome(analysis.Outcome) || analysis.LimitEventKey != th.LastLimitEventKey {
 		d.Logger.Printf("thread %s: newer activity detected before resume (%s); canceling pending resume", tid, analysis.Outcome)
 		_, _ = d.Store.Modify(func(cur *state.State) error {
 			t := cur.Threads[tid]
-			if t == nil || t.Status != state.StatusWaitingForReset {
+			if t == nil || !isWaitingStatus(t.Status) {
 				return nil
 			}
 			t.WaitingSince = time.Time{}
@@ -958,7 +1000,7 @@ func (d *Daemon) attemptResume(ctx context.Context, tid string) {
 	proceed := false
 	_, err = d.Store.Modify(func(cur *state.State) error {
 		t := cur.Threads[tid]
-		if t == nil || t.Status != state.StatusWaitingForReset || t.ExplicitDisarm {
+		if t == nil || !isWaitingStatus(t.Status) || t.ExplicitDisarm {
 			return nil
 		}
 		if t.LastAttemptLimitEventKey == limitEventKey || t.LastResumedLimitEventKey == limitEventKey {
@@ -1066,7 +1108,7 @@ func (d *Daemon) scheduleBackoffOrAttention(ctx context.Context, cfg config.Conf
 
 	_, _ = d.Store.Modify(func(cur *state.State) error {
 		t := cur.Threads[tid]
-		if t == nil || t.Status != state.StatusWaitingForReset {
+		if t == nil || !isWaitingStatus(t.Status) {
 			return nil
 		}
 		if t.RetryCount >= len(d.RetryBackoffs) {

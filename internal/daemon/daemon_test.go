@@ -544,3 +544,88 @@ func TestDaemonEarlyResetPollingAndForcedCheck(t *testing.T) {
 		t.Fatalf("expected forced check to trigger resume #2, got %d calls", len(fc.queueCalls))
 	}
 }
+
+func TestDaemonWeeklyLimitEarlyResetWithoutSleepInhibit(t *testing.T) {
+	codexHome, store, _, fc, inh, d, now := setupTestEnv(t, config.ModeOptIn)
+	tid := "01a2b8f5-01c4-7d00-b64b-ae46f59d3a55"
+	rp := filepath.Join(codexHome, "sessions", "2026", "12", "27", "rollout-2026-12-27T20-00-00-"+tid+".jsonl")
+
+	weeklyReset := now.Unix() + 5*86400 // 5 days out
+	fc.rateLimits = &codex.RateLimitsResponse{
+		OrdinaryUsageAllowed: bPtr(false),
+		RateLimits: codex.RateLimitSnapshot{
+			Primary:   &codex.RateLimitWindow{UsedPercent: 100, ResetsAt: iPtr(now.Unix() + 18000)},
+			Secondary: &codex.RateLimitWindow{UsedPercent: 100, ResetsAt: iPtr(weeklyReset)},
+			PlanType:  sPtr("plus"),
+		},
+	}
+
+	_, _ = store.Modify(func(st *state.State) error {
+		st.Threads[tid] = &state.ThreadState{
+			ThreadID:    tid,
+			Status:      state.StatusArmed,
+			ExplicitArm: true,
+			RolloutPath: rp,
+			ArmedAt:     *now,
+			UpdatedAt:   *now,
+		}
+		return nil
+	})
+	ts := now.Format(time.RFC3339)
+	appendRolloutLines(t, rp, []string{
+		`{"timestamp":"` + ts + `","type":"session_meta","payload":{"id":"` + tid + `","cwd":"/tmp/weekly","thread_source":"user"}}`,
+		`{"timestamp":"` + ts + `","type":"event_msg","payload":{"type":"task_started","turn_id":"turn-w1"}}`,
+		`{"timestamp":"` + ts + `","type":"event_msg","payload":{"type":"token_count","rate_limits":{"limit_id":"codex","primary":{"used_percent":100.0,"window_minutes":300,"resets_at":1800018000},"secondary":{"used_percent":100.0,"window_minutes":10080,"resets_at":1800432000}}}}`,
+		`{"timestamp":"` + ts + `","type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-w1","completed_at":1800000001,"error":{"message":"You’ve hit your usage limit. Try again in 5 days.","codex_error_info":"usage_limit_exceeded"}}}`,
+	})
+
+	ctx := context.Background()
+	d.ProcessRollout(ctx, rp)
+	d.syncInhibitor(ctx)
+
+	st, _ := store.Load()
+	th := st.Threads[tid]
+	if th.Status != state.StatusWaitingForWeeklyReset {
+		t.Fatalf("expected waiting_for_weekly_reset, got %q (reason=%q)", th.Status, th.AttentionReason)
+	}
+	if inh.Active() || st.SleepInhibited {
+		t.Fatalf("weekly wait must NOT hold systemd sleep inhibitor")
+	}
+
+	// +15 minutes: weekly limit still 100% -> must remain waiting_for_weekly_reset (NOT needs_attention!)
+	*now = now.Add(15 * time.Minute)
+	d.CheckEarlyResets(ctx, false)
+	st, _ = store.Load()
+	if st.Threads[tid].Status != state.StatusWaitingForWeeklyReset {
+		t.Fatalf("expected still waiting_for_weekly_reset while weekly=100%%, got %q", st.Threads[tid].Status)
+	}
+	if len(fc.queueCalls) != 0 {
+		t.Fatalf("must not resume while weekly=100%%")
+	}
+
+	// +30 minutes: OpenAI drops a New Year's Eve reset (0% 5h, 0% weekly, ordinaryUsageAllowed=true)!
+	*now = now.Add(15 * time.Minute)
+	fc.rateLimits = &codex.RateLimitsResponse{
+		OrdinaryUsageAllowed: bPtr(true),
+		RateLimits: codex.RateLimitSnapshot{
+			Primary:   &codex.RateLimitWindow{UsedPercent: 0, ResetsAt: iPtr(now.Unix() + 18000)},
+			Secondary: &codex.RateLimitWindow{UsedPercent: 0, ResetsAt: iPtr(now.Unix() + 7*86400)},
+			PlanType:  sPtr("plus"),
+		},
+	}
+	fc.onQueue = func(threadID, msg string) (codex.QueueResult, error) {
+		appendRolloutLines(t, rp, []string{
+			`{"timestamp":"` + now.Format(time.RFC3339) + `","type":"event_msg","payload":{"type":"task_started","turn_id":"turn-nye"}}`,
+		})
+		return codex.QueueResult{ExitCode: 0}, nil
+	}
+
+	d.CheckEarlyResets(ctx, false)
+	if len(fc.queueCalls) != 1 {
+		t.Fatalf("expected early NYE weekly reset to resume thread, got %d queue calls", len(fc.queueCalls))
+	}
+	st, _ = store.Load()
+	if st.Threads[tid].Status != state.StatusArmed || st.Threads[tid].ResumeCount != 1 {
+		t.Fatalf("expected armed with resume_count=1 after NYE weekly reset, got %+v", st.Threads[tid])
+	}
+}

@@ -376,8 +376,8 @@ func runStatus(cfgPath, statePath string, args []string) error {
 		if t.IsPausedGoal {
 			extra += " [Goal]"
 		}
-		if t.Status == state.StatusWaitingForReset && t.ScheduledResumeAt > 0 {
-			extra += fmt.Sprintf(" resume_at=%s", time.Unix(t.ScheduledResumeAt, 0).Local().Format("15:04:05"))
+		if (t.Status == state.StatusWaitingForReset || t.Status == state.StatusWaitingForWeeklyReset) && t.ScheduledResumeAt > 0 {
+			extra += fmt.Sprintf(" resume_at=%s", time.Unix(t.ScheduledResumeAt, 0).Local().Format("2006-01-02 15:04:05"))
 		}
 		if t.AttentionReason != "" {
 			extra += fmt.Sprintf(" attention=%q", t.AttentionReason)
@@ -509,7 +509,7 @@ func runCheck(cfgPath, statePath string, args []string) error {
 	store := state.NewStore(statePath)
 	var waiting int
 	_, err = store.Modify(func(st *state.State) error {
-		waiting = st.WaitingCount()
+		waiting = st.AnyWaitingCount()
 		if waiting > 0 {
 			st.CheckRequestedAt = time.Now().UTC().UnixNano()
 			st.AddEvent("", "check_requested", "early-reset check requested via CLI")

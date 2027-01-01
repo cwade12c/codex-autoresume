@@ -458,7 +458,7 @@ func (s *Server) handleCheck(ctx context.Context) toolResult {
 	var waiting int
 	now := time.Now().UTC()
 	_, err := s.Store.Modify(func(st *state.State) error {
-		waiting = st.WaitingCount()
+		waiting = st.AnyWaitingCount()
 		if waiting > 0 {
 			st.CheckRequestedAt = now.UnixNano()
 			st.AddEvent("", "check_requested", "early-reset check requested via MCP")
@@ -669,8 +669,8 @@ func (s *Server) formatStatus(ctx context.Context, cfg config.Config, filterTID 
 		if t.IsPausedGoal {
 			line += " (Goal)"
 		}
-		if t.Status == state.StatusWaitingForReset && t.ScheduledResumeAt > 0 {
-			line += fmt.Sprintf(" scheduled=%s", time.Unix(t.ScheduledResumeAt, 0).Local().Format("3:04:05 PM"))
+		if (t.Status == state.StatusWaitingForReset || t.Status == state.StatusWaitingForWeeklyReset) && t.ScheduledResumeAt > 0 {
+			line += fmt.Sprintf(" scheduled=%s", time.Unix(t.ScheduledResumeAt, 0).Local().Format("Mon Jan 2 3:04:05 PM"))
 		}
 		if t.AttentionReason != "" {
 			line += fmt.Sprintf(" reason=%q", t.AttentionReason)

@@ -18,26 +18,30 @@ func TestEvaluateForWaitAndResume(t *testing.T) {
 				PlanType:  strPtr("plus"),
 			},
 		}
-		v := EvaluateForWait(resp, 0)
+		v := EvaluateForWait(resp, 0, 0)
 		if !v.CanWaitFor5h || v.Blocked || v.ResetsAt != *reset {
 			t.Fatalf("unexpected wait verdict: %+v", v)
 		}
 	})
 
-	t.Run("weekly exhausted blocks wait and resume", func(t *testing.T) {
+	t.Run("weekly exhausted waits for weekly reset without blocking wait, blocks immediate resume", func(t *testing.T) {
+		weeklyReset := int64(1799028009)
 		resp := &RateLimitsResponse{
 			OrdinaryUsageAllowed: boolPtr(false),
 			RateLimits: RateLimitSnapshot{
 				Primary:   &RateLimitWindow{UsedPercent: 100, ResetsAt: reset},
-				Secondary: &RateLimitWindow{UsedPercent: 100, ResetsAt: int64Ptr(1799028009)},
+				Secondary: &RateLimitWindow{UsedPercent: 100, ResetsAt: int64Ptr(weeklyReset)},
 				PlanType:  strPtr("plus"),
 			},
 		}
-		if v := EvaluateForWait(resp, 0); !v.Blocked {
-			t.Fatalf("expected wait blocked for weekly exhaustion: %+v", v)
+		if v := EvaluateForWait(resp, 0, 0); !v.CanWaitForWeekly || v.CanWaitFor5h || v.Blocked || v.ResetsAt != weeklyReset {
+			t.Fatalf("expected CanWaitForWeekly with weeklyReset=%d, got %+v", weeklyReset, v)
 		}
 		if v := EvaluateForResume(resp); !v.Blocked || v.CanResumeNow {
-			t.Fatalf("expected resume blocked for weekly exhaustion: %+v", v)
+			t.Fatalf("expected immediate resume blocked while weekly=100%%: %+v", v)
+		}
+		if v := EvaluateForEarlyReset(resp, weeklyReset, true); v.Blocked || v.CanResumeNow {
+			t.Fatalf("expected weekly early-reset check to stay waiting (not Blocked) while weekly=100%%: %+v", v)
 		}
 	})
 
@@ -107,8 +111,11 @@ func TestEvaluateForWaitAndResume(t *testing.T) {
 				PlanType:  strPtr("plus"),
 			},
 		}
-		if v := EvaluateForEarlyReset(respReset, origReset); !v.CanResumeNow || v.Blocked {
+		if v := EvaluateForEarlyReset(respReset, origReset, false); !v.CanResumeNow || v.Blocked {
 			t.Fatalf("expected early reset allowed: %+v", v)
+		}
+		if v := EvaluateForEarlyReset(respReset, origReset, true); !v.CanResumeNow || v.Blocked {
+			t.Fatalf("expected early weekly reset allowed when weekly=0%%: %+v", v)
 		}
 
 		// High usage (98%) in same reset window -> fail closed (avoid stale read)
@@ -120,7 +127,7 @@ func TestEvaluateForWaitAndResume(t *testing.T) {
 				PlanType:  strPtr("plus"),
 			},
 		}
-		if v := EvaluateForEarlyReset(respStale, origReset); v.CanResumeNow {
+		if v := EvaluateForEarlyReset(respStale, origReset, false); v.CanResumeNow {
 			t.Fatalf("expected fail-closed on 98%% same window: %+v", v)
 		}
 
@@ -134,7 +141,7 @@ func TestEvaluateForWaitAndResume(t *testing.T) {
 				PlanType:  strPtr("plus"),
 			},
 		}
-		if got := EarlierResetAt(respShorter, origReset); got != shorter {
+		if got := EarlierResetAt(respShorter, origReset, false); got != shorter {
 			t.Fatalf("expected EarlierResetAt=%d, got %d", shorter, got)
 		}
 	})

@@ -79,11 +79,12 @@ type Analysis struct {
 	LastUserMessageOffset  int64
 	LastUserMessageTime    time.Time
 
-	LimitEventKey          string
-	LimitMessage           string
-	LimitErrorCode         string
-	RolloutResetsAt        int64
-	LatestRateLimits       *RolloutRateLimits
+	LimitEventKey            string
+	LimitMessage             string
+	LimitErrorCode           string
+	RolloutResetsAt          int64
+	RolloutSecondaryResetsAt int64
+	LatestRateLimits         *RolloutRateLimits
 	GoalPausedOnUsageLimit bool
 	AbortReason            string
 	SawAutoResumeToolCall  bool
@@ -385,6 +386,9 @@ func AnalyzeFile(path string) (*Analysis, error) {
 						if rl.Primary != nil && rl.Primary.ResetsAt > 0 {
 							a.RolloutResetsAt = rl.Primary.ResetsAt
 						}
+						if rl.Secondary != nil && rl.Secondary.ResetsAt > 0 {
+							a.RolloutSecondaryResetsAt = rl.Secondary.ResetsAt
+						}
 					}
 				}
 
@@ -444,12 +448,11 @@ func AnalyzeFile(path string) (*Analysis, error) {
 					break
 				}
 				if isUsageLimitError(tc.Error.CodexErrorInfo, tc.Error.Message) {
+					a.LimitEventKey = buildLimitEventKey(tc.TurnID, tc.CompletedAt, lineStart, tc.Error.Message)
 					if isWeeklyLimit(a.LatestRateLimits, tc.Error.Message) {
 						a.Outcome = OutcomeUsageLimitWeekly
-						a.LimitEventKey = ""
 					} else {
 						a.Outcome = OutcomeUsageLimit5h
-						a.LimitEventKey = buildLimitEventKey(tc.TurnID, tc.CompletedAt, lineStart, tc.Error.Message)
 					}
 				} else {
 					a.Outcome = OutcomeFailedOther
